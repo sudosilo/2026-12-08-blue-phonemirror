@@ -1,0 +1,234 @@
+package wtf.mohave.phonemirror;
+
+import android.Manifest;
+import android.app.Activity;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.media.projection.MediaProjectionManager;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.ViewGroup;
+import android.widget.Button;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+
+public class MainActivity extends Activity {
+
+    static final int REQ_CAPTURE = 41;
+    static final int REQ_NOTIFY = 42;
+    static final int BLUE = 0xFF1565FF;
+
+    TextView statusView;
+    TextView deviceView;
+    Button startButton;
+    Button modeButton;
+    Button qualityButton;
+    final Handler ui = new Handler(Looper.getMainLooper());
+
+    final Runnable refresh = new Runnable() {
+        @Override
+        public void run() {
+            statusView.setText(MirrorService.status);
+            deviceView.setText(MirrorService.deviceLine);
+            startButton.setText(MirrorService.running ? "STOP" : "START");
+            ui.postDelayed(this, 400);
+        }
+    };
+
+    int dp(int v) {
+        return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics());
+    }
+
+    Button makeButton(String label, int bg, int fg) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setAllCaps(true);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setTextColor(fg);
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(bg);
+        d.setCornerRadius(dp(10));
+        d.setStroke(dp(3), Color.BLACK);
+        b.setBackground(d);
+        b.setStateListAnimator(null);
+        return b;
+    }
+
+    @Override
+    protected void onCreate(Bundle state) {
+        super.onCreate(state);
+        SharedPreferences prefs = getSharedPreferences("mirror", MODE_PRIVATE);
+        MirrorService.fillMode = prefs.getBoolean("fill", true);
+        MirrorService.quality = prefs.getInt("quality", 70);
+
+        getWindow().setStatusBarColor(BLUE);
+
+        FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(Color.WHITE);
+
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.VERTICAL);
+        header.setBackgroundColor(BLUE);
+        header.setGravity(Gravity.CENTER);
+        TextView title = new TextView(this);
+        title.setText("PHONE MIRROR");
+        title.setTextColor(Color.WHITE);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 26);
+        title.setGravity(Gravity.CENTER);
+        header.addView(title);
+        FrameLayout.LayoutParams hp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(76));
+        root.addView(header, hp);
+
+        FrameLayout.LayoutParams rule = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(4));
+        rule.topMargin = dp(76);
+        android.view.View line = new android.view.View(this);
+        line.setBackgroundColor(Color.BLACK);
+        root.addView(line, rule);
+
+        // fixed position status card
+        TextView statusLabel = new TextView(this);
+        statusLabel.setText("STATUS");
+        statusLabel.setTextColor(BLUE);
+        statusLabel.setTypeface(Typeface.DEFAULT_BOLD);
+        statusLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        FrameLayout.LayoutParams slp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(24));
+        slp.topMargin = dp(100);
+        slp.leftMargin = dp(24);
+        root.addView(statusLabel, slp);
+
+        statusView = new TextView(this);
+        statusView.setTextColor(Color.BLACK);
+        statusView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+        statusView.setMaxLines(3);
+        FrameLayout.LayoutParams sp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(90));
+        sp.topMargin = dp(124);
+        sp.leftMargin = dp(24);
+        sp.rightMargin = dp(24);
+        root.addView(statusView, sp);
+
+        deviceView = new TextView(this);
+        deviceView.setTextColor(0xFF333333);
+        deviceView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        deviceView.setMaxLines(2);
+        FrameLayout.LayoutParams dpv = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(50));
+        dpv.topMargin = dp(214);
+        dpv.leftMargin = dp(24);
+        dpv.rightMargin = dp(24);
+        root.addView(deviceView, dpv);
+
+        // buttons at fixed spots from the top so nothing pushes them
+        startButton = makeButton("START", BLUE, Color.WHITE);
+        FrameLayout.LayoutParams bp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(84));
+        bp.topMargin = dp(290);
+        bp.leftMargin = dp(24);
+        bp.rightMargin = dp(24);
+        root.addView(startButton, bp);
+
+        modeButton = makeButton(modeLabel(), Color.WHITE, BLUE);
+        FrameLayout.LayoutParams mp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(64));
+        mp.topMargin = dp(400);
+        mp.leftMargin = dp(24);
+        mp.rightMargin = dp(24);
+        root.addView(modeButton, mp);
+
+        qualityButton = makeButton(qualityLabel(), Color.WHITE, BLUE);
+        FrameLayout.LayoutParams qp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(64));
+        qp.topMargin = dp(484);
+        qp.leftMargin = dp(24);
+        qp.rightMargin = dp(24);
+        root.addView(qualityButton, qp);
+
+        setContentView(root);
+
+        startButton.setOnClickListener(v -> {
+            if (MirrorService.running) {
+                Intent stop = new Intent(this, MirrorService.class);
+                stop.setAction(MirrorService.ACTION_STOP);
+                startService(stop);
+            } else {
+                askNotifyThenCapture();
+            }
+        });
+
+        modeButton.setOnClickListener(v -> {
+            MirrorService.fillMode = !MirrorService.fillMode;
+            prefs.edit().putBoolean("fill", MirrorService.fillMode).apply();
+            modeButton.setText(modeLabel());
+        });
+
+        qualityButton.setOnClickListener(v -> {
+            int q = MirrorService.quality;
+            q = q == 50 ? 70 : (q == 70 ? 90 : 50);
+            MirrorService.quality = q;
+            prefs.edit().putInt("quality", q).apply();
+            qualityButton.setText(qualityLabel());
+        });
+    }
+
+    String modeLabel() {
+        return MirrorService.fillMode ? "VIEW: FILL" : "VIEW: FIT";
+    }
+
+    String qualityLabel() {
+        int q = MirrorService.quality;
+        return q == 50 ? "QUALITY: FAST" : (q == 90 ? "QUALITY: SHARP" : "QUALITY: NORMAL");
+    }
+
+    void askNotifyThenCapture() {
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIFY);
+            return;
+        }
+        startCapture();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int code, String[] perms, int[] results) {
+        super.onRequestPermissionsResult(code, perms, results);
+        if (code == REQ_NOTIFY) startCapture();
+    }
+
+    void startCapture() {
+        MediaProjectionManager mpm = (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
+        startActivityForResult(mpm.createScreenCaptureIntent(), REQ_CAPTURE);
+    }
+
+    @Override
+    protected void onActivityResult(int code, int result, Intent data) {
+        super.onActivityResult(code, result, data);
+        if (code != REQ_CAPTURE) return;
+        if (result != RESULT_OK || data == null) {
+            MirrorService.status = "Screen sharing was not allowed. Tap START to try again.";
+            return;
+        }
+        Intent svc = new Intent(this, MirrorService.class);
+        svc.setAction(MirrorService.ACTION_START);
+        svc.putExtra("code", result);
+        svc.putExtra("data", data);
+        startForegroundService(svc);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        ui.post(refresh);
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        ui.removeCallbacks(refresh);
+    }
+}

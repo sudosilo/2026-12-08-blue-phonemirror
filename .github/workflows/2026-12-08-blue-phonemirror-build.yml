@@ -1,0 +1,78 @@
+name: build-and-publish
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: arduino/setup-arduino-cli@b3cda96fddef6af6c56b4c5efb5c47e2357935db # v2
+
+      - name: Install ESP32 core and libraries
+        run: |
+          URL=https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index --additional-urls $URL
+          arduino-cli core install esp32:esp32@4.0.0 --additional-urls $URL
+          arduino-cli lib install "GFX Library for Arduino@1.7.0" "JPEGDEC@1.8.5"
+
+      - name: Compile firmware
+        run: |
+          arduino-cli compile \
+            --fqbn esp32:esp32:esp32c6:CDCOnBoot=cdc,PartitionScheme=huge_app \
+            --output-dir build \
+            firmware/2026-12-08-blue-phonemirror-v1
+          ls -la build
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Build Android app
+        working-directory: android
+        run: gradle --no-daemon assembleRelease
+
+      - name: Assemble site
+        run: |
+          mkdir -p site
+          cp build/2026-12-08-blue-phonemirror-v1.ino.merged.bin site/2026-12-08-blue-phonemirror-v1.bin
+          cp android/app/build/outputs/apk/release/app-release.apk site/2026-12-08-blue-phonemirror-v1.apk
+          cp web/* site/
+          ls -la site
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  deploy:
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

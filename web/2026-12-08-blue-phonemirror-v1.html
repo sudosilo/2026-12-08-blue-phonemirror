@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Phone Mirror Flasher</title>
+<script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
+<style>
+  body { margin: 0; background: #ffffff; color: #111; font-family: system-ui, sans-serif; }
+  header { background: #1565ff; color: #fff; padding: 18px 20px; border-bottom: 4px solid #000; }
+  header h1 { margin: 0; font-size: 22px; letter-spacing: 1px; }
+  main { max-width: 560px; margin: 0 auto; padding: 20px; }
+  .card { border: 3px solid #000; border-radius: 10px; padding: 18px; margin-bottom: 18px; background: #f4f8ff; }
+  .card h2 { margin: 0 0 10px 0; font-size: 18px; color: #1565ff; }
+  .card p { margin: 0 0 10px 0; line-height: 1.45; }
+  .flash, .get { display: inline-block; background: #1565ff; color: #fff; border: 3px solid #000; border-radius: 8px; padding: 14px 22px; font-size: 18px; font-weight: 700; cursor: pointer; text-decoration: none; }
+  .note { font-size: 14px; color: #333; }
+</style>
+</head>
+<body>
+<header><h1>PHONE MIRROR</h1></header>
+<main>
+  <div class="card">
+    <h2>Tiny screen firmware</h2>
+    <p>For the ESP32-C6 board with the 1.47 inch screen. Plug the board in with a USB-C data cable, press the button, and pick the serial port that appears.</p>
+    <p>After flashing, the page offers to connect the board to WiFi. Pick your network or your phone hotspot and type the password. You can skip this and use the board's own hotspot instead.</p>
+    <esp-web-install-button manifest="2026-12-08-blue-phonemirror-v1-manifest.json">
+      <button slot="activate" class="flash">FLASH MY BOARD</button>
+      <span slot="unsupported">This browser cannot flash boards. Open this page in Chrome or Edge.</span>
+      <span slot="not-allowed">This page must be opened over https.</span>
+    </esp-web-install-button>
+  </div>
+  <div class="card">
+    <h2>Android app</h2>
+    <p>The app captures your phone screen and sends it to the tiny screen. Your phone and the board need to share a network: the same WiFi, your phone hotspot, or the board's own hotspot named BLUE-MIRROR with password bluemirror.</p>
+    <a class="get" href="2026-12-08-blue-phonemirror-v1.apk">GET THE APP</a>
+  </div>
+  <div class="card note">
+    <p>The board screen shows its hotspot name, its WiFi address, and a prompt to open the app while it waits.</p>
+    <p>If the board stops responding to the flasher, hold BOOT, tap RESET, release BOOT, then flash again.</p>
+  </div>
+</main>
+</body>
+</html>

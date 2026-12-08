@@ -1,0 +1,40 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'wtf.mohave.phonemirror'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'wtf.mohave.phonemirror'
+        minSdk 29
+        targetSdk 35
+        versionCode 1
+        versionName '1'
+    }
+
+    signingConfigs {
+        mirror {
+            storeFile file('2026-12-08-blue-phonemirror-v1.keystore')
+            storePassword 'bluemirror'
+            keyAlias 'phonemirror'
+            keyPassword 'bluemirror'
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.mirror
+        }
+        debug {
+            signingConfig signingConfigs.mirror
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}

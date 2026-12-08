@@ -1,0 +1,14 @@
+{
+  "name": "Phone Mirror",
+  "version": "1",
+  "new_install_prompt_erase": true,
+  "builds": [
+    {
+      "chipFamily": "ESP32-C6",
+      "improv": true,
+      "parts": [
+        { "path": "2026-12-08-blue-phonemirror-v1.bin", "offset": 0 }
+      ]
+    }
+  ]
+}

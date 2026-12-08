@@ -1,0 +1,380 @@
+package wtf.mohave.phonemirror;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.ServiceInfo;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.PixelFormat;
+import android.graphics.Rect;
+import android.hardware.display.DisplayManager;
+import android.hardware.display.VirtualDisplay;
+import android.media.Image;
+import android.media.ImageReader;
+import android.media.projection.MediaProjection;
+import android.media.projection.MediaProjectionManager;
+import android.net.wifi.WifiManager;
+import android.os.Build;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.os.IBinder;
+import android.util.DisplayMetrics;
+import android.view.WindowManager;
+
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.net.SocketTimeoutException;
+import java.nio.ByteBuffer;
+
+public class MirrorService extends Service {
+
+    static final String ACTION_START = "wtf.mohave.phonemirror.START";
+    static final String ACTION_STOP = "wtf.mohave.phonemirror.STOP";
+    static final String CHANNEL = "mirror";
+    static final int FRAME_PORT = 8686;
+    static final int BEACON_PORT = 8687;
+    static final String AP_IP = "192.168.4.1";
+
+    static volatile boolean running = false;
+    static volatile boolean fillMode = true;
+    static volatile int quality = 70;
+    static volatile String status = "Tap START to mirror this phone onto the tiny screen.";
+    static volatile String deviceLine = "";
+
+    MediaProjection projection;
+    VirtualDisplay virtualDisplay;
+    ImageReader reader;
+    HandlerThread captureThread;
+    Thread sendThread;
+    volatile boolean stopFlag = false;
+
+    final Object frameLock = new Object();
+    Bitmap latest;
+    long latestStamp = 0;
+
+    int targetW = 172;
+    int targetH = 320;
+
+    @Override
+    public IBinder onBind(Intent intent) {
+        return null;
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        if (intent == null || ACTION_STOP.equals(intent.getAction())) {
+            shutdown("Stopped. Tap START to mirror again.");
+            return START_NOT_STICKY;
+        }
+        if (ACTION_START.equals(intent.getAction())) {
+            if (running) return START_NOT_STICKY;
+            goForeground();
+            int code = intent.getIntExtra("code", 0);
+            Intent data = intent.getParcelableExtra("data");
+            MediaProjectionManager mpm = (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
+            try {
+                projection = mpm.getMediaProjection(code, data);
+            } catch (Exception e) {
+                projection = null;
+            }
+            if (projection == null) {
+                shutdown("Screen sharing failed. Tap START to try again.");
+                return START_NOT_STICKY;
+            }
+            running = true;
+            stopFlag = false;
+            startCapture();
+            sendThread = new Thread(this::sendLoop, "mirror-send");
+            sendThread.start();
+        }
+        return START_NOT_STICKY;
+    }
+
+    void goForeground() {
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        NotificationChannel ch = new NotificationChannel(CHANNEL, "Phone Mirror", NotificationManager.IMPORTANCE_LOW);
+        nm.createNotificationChannel(ch);
+
+        Intent stop = new Intent(this, MirrorService.class);
+        stop.setAction(ACTION_STOP);
+        PendingIntent stopPi = PendingIntent.getService(this, 1, stop, PendingIntent.FLAG_IMMUTABLE);
+        Intent open = new Intent(this, MainActivity.class);
+        PendingIntent openPi = PendingIntent.getActivity(this, 2, open, PendingIntent.FLAG_IMMUTABLE);
+
+        Notification n = new Notification.Builder(this, CHANNEL)
+                .setContentTitle("Phone Mirror")
+                .setContentText("Mirroring to the tiny screen")
+                .setSmallIcon(R.drawable.ic_stat_mirror)
+                .setColor(0xFF1565FF)
+                .setContentIntent(openPi)
+                .addAction(new Notification.Action.Builder(null, "STOP", stopPi).build())
+                .setOngoing(true)
+                .build();
+        if (Build.VERSION.SDK_INT >= 29) {
+            startForeground(7, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
+        } else {
+            startForeground(7, n);
+        }
+    }
+
+    void startCapture() {
+        WindowManager wm = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
+        DisplayMetrics dm = new DisplayMetrics();
+        wm.getDefaultDisplay().getRealMetrics(dm);
+        int sw = Math.min(dm.widthPixels, dm.heightPixels);
+        int sh = Math.max(dm.widthPixels, dm.heightPixels);
+        int capW = 360;
+        int capH = Math.round(capW * (sh / (float) sw));
+        capH = capH & ~1;
+
+        captureThread = new HandlerThread("mirror-capture");
+        captureThread.start();
+        Handler h = new Handler(captureThread.getLooper());
+
+        projection.registerCallback(new MediaProjection.Callback() {
+            @Override
+            public void onStop() {
+                shutdown("Screen sharing ended. Tap START to mirror again.");
+            }
+        }, h);
+
+        reader = ImageReader.newInstance(capW, capH, PixelFormat.RGBA_8888, 2);
+        final int fw = capW;
+        final int fh = capH;
+        reader.setOnImageAvailableListener(r -> {
+            Image img = null;
+            try {
+                img = r.acquireLatestImage();
+                if (img == null) return;
+                Image.Plane p = img.getPlanes()[0];
+                ByteBuffer buf = p.getBuffer();
+                int pixelStride = p.getPixelStride();
+                int rowStride = p.getRowStride();
+                int padW = rowStride / pixelStride;
+                Bitmap full = Bitmap.createBitmap(padW, fh, Bitmap.Config.ARGB_8888);
+                full.copyPixelsFromBuffer(buf);
+                Bitmap crop = padW == fw ? full : Bitmap.createBitmap(full, 0, 0, fw, fh);
+                synchronized (frameLock) {
+                    if (latest != null && latest != crop) latest.recycle();
+                    latest = crop;
+                    latestStamp = System.nanoTime();
+                    frameLock.notifyAll();
+                }
+                if (crop != full) full.recycle();
+            } catch (Exception ignored) {
+            } finally {
+                if (img != null) img.close();
+            }
+        }, h);
+
+        virtualDisplay = projection.createVirtualDisplay("phonemirror", capW, capH, dm.densityDpi / 3,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader.getSurface(), null, h);
+    }
+
+    String[] discover() {
+        WifiManager wifi = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+        WifiManager.MulticastLock lock = wifi.createMulticastLock("phonemirror");
+        lock.setReferenceCounted(false);
+        lock.acquire();
+        DatagramSocket sock = null;
+        try {
+            sock = new DatagramSocket(null);
+            sock.setReuseAddress(true);
+            sock.setBroadcast(true);
+            sock.bind(new InetSocketAddress(BEACON_PORT));
+            sock.setSoTimeout(800);
+            long end = System.currentTimeMillis() + 3500;
+            byte[] b = new byte[256];
+            while (System.currentTimeMillis() < end && !stopFlag) {
+                DatagramPacket pk = new DatagramPacket(b, b.length);
+                try {
+                    sock.receive(pk);
+                } catch (SocketTimeoutException t) {
+                    continue;
+                }
+                String msg = new String(pk.getData(), 0, pk.getLength(), "UTF-8").trim();
+                String[] parts = msg.split(" ");
+                if (parts.length >= 5 && parts[0].equals("PHONEMIRROR")) {
+                    return parts;
+                }
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (sock != null) sock.close();
+            lock.release();
+        }
+        return null;
+    }
+
+    Socket connect() {
+        SharedPreferences prefs = getSharedPreferences("mirror", MODE_PRIVATE);
+        status = "Looking for the tiny screen on this WiFi...";
+        String[] found = discover();
+        java.util.ArrayList<String> tries = new java.util.ArrayList<>();
+        if (found != null) {
+            try {
+                targetW = Integer.parseInt(found[2]);
+                targetH = Integer.parseInt(found[3]);
+            } catch (Exception ignored) {
+            }
+            tries.add(found[4]);
+        }
+        String last = prefs.getString("lastIp", "");
+        if (!last.isEmpty() && !tries.contains(last)) tries.add(last);
+        if (!tries.contains(AP_IP)) tries.add(AP_IP);
+
+        for (String ip : tries) {
+            if (stopFlag) return null;
+            status = "Connecting to " + ip + " ...";
+            try {
+                Socket s = new Socket();
+                s.connect(new InetSocketAddress(ip, FRAME_PORT), 2500);
+                s.setTcpNoDelay(true);
+                s.setSoTimeout(4000);
+                prefs.edit().putString("lastIp", ip).apply();
+                deviceLine = "Tiny screen at " + ip;
+                return s;
+            } catch (Exception ignored) {
+            }
+        }
+        status = "Tiny screen not found. Join its hotspot (BLUE-MIRROR) or the same WiFi. Retrying...";
+        deviceLine = "";
+        return null;
+    }
+
+    byte[] encode(Bitmap src) {
+        Bitmap out = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888);
+        Canvas c = new Canvas(out);
+        c.drawColor(fillMode ? Color.BLACK : 0xFF1565FF);
+        Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
+        float sx = targetW / (float) src.getWidth();
+        float sy = targetH / (float) src.getHeight();
+        float s = fillMode ? Math.max(sx, sy) : Math.min(sx, sy);
+        float dw = src.getWidth() * s;
+        float dh = src.getHeight() * s;
+        float left = (targetW - dw) / 2f;
+        float top = (targetH - dh) / 2f;
+        c.drawBitmap(src, null, new android.graphics.RectF(left, top, left + dw, top + dh), paint);
+        ByteArrayOutputStream bos = new ByteArrayOutputStream(32 * 1024);
+        out.compress(Bitmap.CompressFormat.JPEG, quality, bos);
+        out.recycle();
+        return bos.toByteArray();
+    }
+
+    void sendLoop() {
+        long frames = 0;
+        long fpsStart = System.currentTimeMillis();
+        while (!stopFlag) {
+            Socket sock = connect();
+            if (sock == null) {
+                sleepQuiet(1500);
+                continue;
+            }
+            status = "Mirroring. Your screen is on the tiny display.";
+            long sentStamp = 0;
+            long lastSend = 0;
+            try {
+                OutputStream os = sock.getOutputStream();
+                InputStream is = sock.getInputStream();
+                while (!stopFlag) {
+                    Bitmap frame = null;
+                    synchronized (frameLock) {
+                        long waitUntil = System.currentTimeMillis() + 2000;
+                        while (!stopFlag && latestStamp == sentStamp && System.currentTimeMillis() < waitUntil) {
+                            frameLock.wait(250);
+                        }
+                        if (latest != null && !latest.isRecycled()) {
+                            frame = latest.copy(Bitmap.Config.ARGB_8888, false);
+                            sentStamp = latestStamp;
+                        }
+                    }
+                    if (frame == null) continue;
+                    byte[] jpg = encode(frame);
+                    frame.recycle();
+                    int n = jpg.length;
+                    byte[] hdr = new byte[]{(byte) n, (byte) (n >> 8), (byte) (n >> 16), (byte) (n >> 24)};
+                    os.write(hdr);
+                    os.write(jpg);
+                    os.flush();
+                    int ack = is.read();
+                    if (ack != 'K') throw new Exception("no ack");
+                    lastSend = System.currentTimeMillis();
+                    frames++;
+                    long el = lastSend - fpsStart;
+                    if (el > 2000) {
+                        float fps = frames * 1000f / el;
+                        status = "Mirroring. " + String.format(java.util.Locale.US, "%.1f", fps) + " frames per second.";
+                        frames = 0;
+                        fpsStart = lastSend;
+                    }
+                }
+            } catch (Exception e) {
+                if (!stopFlag) status = "Connection dropped. Reconnecting...";
+            } finally {
+                try {
+                    sock.close();
+                } catch (Exception ignored) {
+                }
+            }
+            if (!stopFlag) sleepQuiet(800);
+        }
+    }
+
+    void sleepQuiet(long ms) {
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException ignored) {
+        }
+    }
+
+    synchronized void shutdown(String msg) {
+        stopFlag = true;
+        running = false;
+        status = msg;
+        deviceLine = "";
+        synchronized (frameLock) {
+            frameLock.notifyAll();
+        }
+        if (virtualDisplay != null) {
+            virtualDisplay.release();
+            virtualDisplay = null;
+        }
+        if (projection != null) {
+            MediaProjection p = projection;
+            projection = null;
+            try {
+                p.stop();
+            } catch (Exception ignored) {
+            }
+        }
+        if (reader != null) {
+            reader.close();
+            reader = null;
+        }
+        if (captureThread != null) {
+            captureThread.quitSafely();
+            captureThread = null;
+        }
+        stopForeground(STOP_FOREGROUND_REMOVE);
+        stopSelf();
+    }
+
+    @Override
+    public void onDestroy() {
+        if (running) shutdown("Stopped. Tap START to mirror again.");
+        super.onDestroy();
+    }
+}

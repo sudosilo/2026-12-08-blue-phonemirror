@@ -4,7 +4,14 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Phone Mirror Flasher</title>
-<script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
+<script type="module">
+  // Chrome on Android has WebUSB but no wired Web Serial, so bridge the board's USB serial through WebUSB.
+  if (!("serial" in navigator) && "usb" in navigator) {
+    const mod = await import("https://cdn.jsdelivr.net/npm/web-serial-polyfill@1.0.15/dist/serial.js");
+    Object.defineProperty(navigator, "serial", { value: mod.serial, configurable: true });
+  }
+  await import("https://unpkg.com/esp-web-tools@10.2.1/dist/web/install-button.js?module");
+</script>
 <style>
   body { margin: 0; background: #ffffff; color: #111; font-family: system-ui, sans-serif; }
   header { background: #1565ff; color: #fff; padding: 18px 20px; border-bottom: 4px solid #000; }
@@ -22,11 +29,11 @@
 <main>
   <div class="card">
     <h2>Tiny screen firmware</h2>
-    <p>For the ESP32-C6 board with the 1.47 inch screen. Plug the board in with a USB-C data cable, press the button, and pick the serial port that appears.</p>
+    <p>For the ESP32-C6 board with the 1.47 inch screen. Plug the board into this phone or computer with a USB-C data cable, press the button, and pick the board from the list. On a phone, tap OK when Android asks to let Chrome use the USB device.</p>
     <p>After flashing, the page offers to connect the board to WiFi. Pick your network or your phone hotspot and type the password. You can skip this and use the board's own hotspot instead.</p>
     <esp-web-install-button manifest="2026-12-08-blue-phonemirror-v1-manifest.json">
       <button slot="activate" class="flash">FLASH MY BOARD</button>
-      <span slot="unsupported">This browser cannot flash boards. Open this page in Chrome or Edge.</span>
+      <span slot="unsupported">This browser cannot flash boards. Open this page in Chrome.</span>
       <span slot="not-allowed">This page must be opened over https.</span>
     </esp-web-install-button>
   </div>
@@ -37,7 +44,7 @@
   </div>
   <div class="card note">
     <p>The board screen shows its hotspot name, its WiFi address, and a prompt to open the app while it waits.</p>
-    <p>If the board stops responding to the flasher, hold BOOT, tap RESET, release BOOT, then flash again.</p>
+    <p>If the board does not show up in the list or the flash stops partway, unplug the board, hold its BOOT button, plug it back in, release BOOT, then press FLASH MY BOARD again. When flashing finishes, press RESET on the board.</p>
   </div>
 </main>
 </body>

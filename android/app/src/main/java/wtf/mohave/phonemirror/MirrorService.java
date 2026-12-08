@@ -221,7 +221,7 @@ public class MirrorService extends Service {
 
     Socket connect() {
         SharedPreferences prefs = getSharedPreferences("mirror", MODE_PRIVATE);
-        status = "Looking for the tiny screen on this WiFi...";
+        status = "No board on USB. Looking for the tiny screen on WiFi...";
         String[] found = discover();
         java.util.ArrayList<String> tries = new java.util.ArrayList<>();
         if (found != null) {
@@ -250,7 +250,7 @@ public class MirrorService extends Service {
             } catch (Exception ignored) {
             }
         }
-        status = "Tiny screen not found. Join its hotspot (BLUE-MIRROR) or the same WiFi. Retrying...";
+        status = "Tiny screen not found. Plug it into this phone with a USB-C cable. Retrying...";
         deviceLine = "";
         return null;
     }
@@ -274,33 +274,108 @@ public class MirrorService extends Service {
         return bos.toByteArray();
     }
 
+    static volatile boolean needsFlash = false;
+
+    long sentStamp = 0;
+    long frames = 0;
+    long fpsStart = 0;
+
+    /** Waits up to two seconds for a new screen frame; resends the last one as a keepalive. */
+    Bitmap nextFrame() throws InterruptedException {
+        synchronized (frameLock) {
+            long waitUntil = System.currentTimeMillis() + 2000;
+            while (!stopFlag && latestStamp == sentStamp && System.currentTimeMillis() < waitUntil) {
+                frameLock.wait(250);
+            }
+            if (latest != null && !latest.isRecycled()) {
+                sentStamp = latestStamp;
+                return latest.copy(Bitmap.Config.ARGB_8888, false);
+            }
+        }
+        return null;
+    }
+
+    void countFrame(String how) {
+        frames++;
+        long now = System.currentTimeMillis();
+        long el = now - fpsStart;
+        if (el > 2000) {
+            float fps = frames * 1000f / el;
+            status = "Mirroring " + how + ". " + String.format(java.util.Locale.US, "%.1f", fps) + " frames per second.";
+            frames = 0;
+            fpsStart = now;
+        }
+    }
+
+    void runUsb() {
+        UsbLink link = UsbLink.open(this);
+        if (link == null) {
+            status = "Board found on USB. Tap START and allow USB access when Android asks.";
+            deviceLine = "Tiny screen on USB";
+            return;
+        }
+        try {
+            String hi = link.hello();
+            if (hi == null) {
+                needsFlash = true;
+                status = "The board on USB does not have the Phone Mirror firmware yet. Tap FLASH BOARD.";
+                deviceLine = "Tiny screen on USB, not flashed";
+                return;
+            }
+            needsFlash = false;
+            String[] parts = hi.split(" ");
+            if (parts.length >= 4) {
+                try {
+                    targetW = Integer.parseInt(parts[2]);
+                    targetH = Integer.parseInt(parts[3]);
+                } catch (Exception ignored) {
+                }
+            }
+            deviceLine = "Tiny screen on USB";
+            status = "Mirroring over USB.";
+            sentStamp = 0;
+            frames = 0;
+            fpsStart = System.currentTimeMillis();
+            while (!stopFlag) {
+                Bitmap frame = nextFrame();
+                if (frame == null) continue;
+                byte[] jpg = encode(frame);
+                frame.recycle();
+                if (!link.sendFrame(jpg)) {
+                    if (!stopFlag) status = "USB connection dropped. Reconnecting...";
+                    break;
+                }
+                countFrame("over USB");
+            }
+        } catch (InterruptedException ignored) {
+        } finally {
+            link.close();
+        }
+    }
+
     void sendLoop() {
-        long frames = 0;
-        long fpsStart = System.currentTimeMillis();
         while (!stopFlag) {
+            if (UsbLink.findBoard(this) != null) {
+                runUsb();
+                if (!stopFlag) sleepQuiet(1000);
+                continue;
+            }
+            needsFlash = false;
             Socket sock = connect();
             if (sock == null) {
                 sleepQuiet(1500);
                 continue;
             }
-            status = "Mirroring. Your screen is on the tiny display.";
-            long sentStamp = 0;
-            long lastSend = 0;
+            status = "Mirroring over WiFi.";
+            sentStamp = 0;
+            frames = 0;
+            fpsStart = System.currentTimeMillis();
             try {
                 OutputStream os = sock.getOutputStream();
                 InputStream is = sock.getInputStream();
                 while (!stopFlag) {
-                    Bitmap frame = null;
-                    synchronized (frameLock) {
-                        long waitUntil = System.currentTimeMillis() + 2000;
-                        while (!stopFlag && latestStamp == sentStamp && System.currentTimeMillis() < waitUntil) {
-                            frameLock.wait(250);
-                        }
-                        if (latest != null && !latest.isRecycled()) {
-                            frame = latest.copy(Bitmap.Config.ARGB_8888, false);
-                            sentStamp = latestStamp;
-                        }
-                    }
+                    if (UsbLink.findBoard(this) != null) break;
+                    Bitmap frame = nextFrame();
                     if (frame == null) continue;
                     byte[] jpg = encode(frame);
                     frame.recycle();
@@ -311,15 +386,7 @@ public class MirrorService extends Service {
                     os.flush();
                     int ack = is.read();
                     if (ack != 'K') throw new Exception("no ack");
-                    lastSend = System.currentTimeMillis();
-                    frames++;
-                    long el = lastSend - fpsStart;
-                    if (el > 2000) {
-                        float fps = frames * 1000f / el;
-                        status = "Mirroring. " + String.format(java.util.Locale.US, "%.1f", fps) + " frames per second.";
-                        frames = 0;
-                        fpsStart = lastSend;
-                    }
+                    countFrame("over WiFi");
                 }
             } catch (Exception e) {
                 if (!stopFlag) status = "Connection dropped. Reconnecting...";

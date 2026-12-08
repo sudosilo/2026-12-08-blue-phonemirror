@@ -30,7 +30,7 @@
   <div class="card">
     <h2>Tiny screen firmware</h2>
     <p>For the ESP32-C6 board with the 1.47 inch screen. Plug the board into this phone or computer with a USB-C data cable, press the button, and pick the board from the list. On a phone, tap OK when Android asks to let Chrome use the USB device.</p>
-    <p>After flashing, the page offers to connect the board to WiFi. Pick your network or your phone hotspot and type the password. You can skip this and use the board's own hotspot instead.</p>
+    <p>After flashing, the page offers to connect the board to WiFi. Skip it. Mirroring runs over the USB cable, and WiFi is only for running the board without a cable.</p>
     <esp-web-install-button manifest="2026-12-08-blue-phonemirror-v1-manifest.json">
       <button slot="activate" class="flash">FLASH MY BOARD</button>
       <span slot="unsupported">This browser cannot flash boards. Open this page in Chrome.</span>
@@ -39,7 +39,7 @@
   </div>
   <div class="card">
     <h2>Android app</h2>
-    <p>The app captures your phone screen and sends it to the tiny screen. Your phone and the board need to share a network: the same WiFi, your phone hotspot, or the board's own hotspot named BLUE-MIRROR with password bluemirror.</p>
+    <p>The app captures your phone screen and sends it to the tiny screen over the USB cable. Plug the board into the phone, open the app, and tap START. With no cable plugged in, the app looks for the board over WiFi or the board's own hotspot named BLUE-MIRROR with password bluemirror.</p>
     <a class="get" href="2026-12-08-blue-phonemirror-v1.apk">GET THE APP</a>
   </div>
   <div class="card note">

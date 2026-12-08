@@ -100,9 +100,9 @@ void drawIdle(bool force) {
 
   gfx->drawRect(10, y, SCREEN_W - 20, 70, BLACK565);
   gfx->drawRect(11, y + 1, SCREEN_W - 22, 68, BLACK565);
-  centerText("Open the Phone", y + 14, 1, BLACK565);
-  centerText("Mirror app and", y + 28, 1, BLACK565);
-  centerText("tap START", y + 42, 1, BLUE565);
+  centerText("Plug into phone", y + 14, 1, BLACK565);
+  centerText("by USB, open app", y + 28, 1, BLACK565);
+  centerText("and tap START", y + 42, 1, BLUE565);
 
   gfx->fillRect(0, SCREEN_H - 6, SCREEN_W, 6, BLUE565);
 }
@@ -223,34 +223,91 @@ void improvHandle(const uint8_t *data, uint8_t len) {
   }
 }
 
-void improvPoll() {
-  while (Serial.available()) {
-    uint8_t c = Serial.read();
-    if (impLen < 6) {
-      const char *hdr = "IMPROV";
-      if (c == (uint8_t)hdr[impLen]) {
-        impBuf[impLen++] = c;
-      } else if (c == 'I') {
-        impBuf[0] = 'I';
-        impLen = 1;
-      } else {
-        impLen = 0;
+void improvFeed(uint8_t c) {
+  if (impLen < 6) {
+    const char *hdr = "IMPROV";
+    if (c == (uint8_t)hdr[impLen]) {
+      impBuf[impLen++] = c;
+    } else if (c == 'I') {
+      impBuf[0] = 'I';
+      impLen = 1;
+    } else {
+      impLen = 0;
+    }
+    return;
+  }
+  impBuf[impLen++] = c;
+  if (impLen >= 9) {
+    uint8_t len = impBuf[8];
+    if (impLen == (size_t)(9 + len + 1)) {
+      uint8_t sum = 0;
+      for (size_t i = 0; i < impLen - 1; i++) sum += impBuf[i];
+      if (sum == impBuf[impLen - 1] && impBuf[6] == 1 && impBuf[7] == IMPROV_RPC) {
+        improvHandle(impBuf + 9, len);
       }
+      impLen = 0;
+    }
+  }
+  if (impLen >= sizeof(impBuf)) impLen = 0;
+}
+
+// ---------- USB stream (phone app over the USB cable) ----------
+bool usbActive = false;
+uint32_t lastUsbFrame = 0;
+
+void drawJpeg(uint32_t len) {
+  if (jpeg.openRAM(jpgBuf, len, jpegDraw)) {
+    jpeg.setPixelType(RGB565_BIG_ENDIAN);
+    jpeg.decode(0, 0, 0);
+    jpeg.close();
+  }
+}
+
+void handleUsbPacket() {
+  uint8_t h[4];
+  if (Serial.readBytes(h, 4) != 4) return;
+  if (h[0] != 'B') return;
+  if (h[1] == 'H' && h[2] == 'E' && h[3] == 'L') {
+    Serial.print("PHONEMIRROR " FW_VERSION " ");
+    Serial.print(SCREEN_W);
+    Serial.print(" ");
+    Serial.print(SCREEN_H);
+    Serial.print("\n");
+    Serial.flush();
+    return;
+  }
+  if (h[1] == 'M' && h[2] == 'I' && h[3] == 'R') {
+    uint8_t l[4];
+    if (Serial.readBytes(l, 4) != 4) return;
+    uint32_t len = l[0] | (l[1] << 8) | (l[2] << 16) | ((uint32_t)l[3] << 24);
+    if (len == 0 || len > MAX_JPEG) return;
+    if (Serial.readBytes(jpgBuf, len) != len) return;
+    if (streaming) endStream();
+    if (!usbActive) {
+      usbActive = true;
+      led(0, 0, 40);
+    }
+    drawJpeg(len);
+    Serial.write((uint8_t)'K');
+    Serial.flush();
+    lastUsbFrame = millis();
+  }
+}
+
+void serialPoll() {
+  while (Serial.available()) {
+    int c = Serial.peek();
+    if (impLen == 0 && c == 'B') {
+      handleUsbPacket();
       continue;
     }
-    impBuf[impLen++] = c;
-    if (impLen >= 9) {
-      uint8_t len = impBuf[8];
-      if (impLen == (size_t)(9 + len + 1)) {
-        uint8_t sum = 0;
-        for (size_t i = 0; i < impLen - 1; i++) sum += impBuf[i];
-        if (sum == impBuf[impLen - 1] && impBuf[6] == 1 && impBuf[7] == IMPROV_RPC) {
-          improvHandle(impBuf + 9, len);
-        }
-        impLen = 0;
-      }
-    }
-    if (impLen >= sizeof(impBuf)) impLen = 0;
+    Serial.read();
+    improvFeed((uint8_t)c);
+  }
+  if (usbActive && millis() - lastUsbFrame > 3000) {
+    usbActive = false;
+    led(0, 0, 0);
+    drawIdle(true);
   }
 }
 
@@ -288,6 +345,7 @@ bool readExact(uint8_t *dst, size_t n, uint32_t timeoutMs) {
   return true;
 }
 
+void drawIdle(bool force);
 void endStream() {
   if (client) client.stop();
   streaming = false;
@@ -316,11 +374,7 @@ void serviceClient() {
     uint32_t len = h[0] | (h[1] << 8) | (h[2] << 16) | ((uint32_t)h[3] << 24);
     if (len == 0 || len > MAX_JPEG) { endStream(); return; }
     if (!readExact(jpgBuf, len, 3000)) { endStream(); return; }
-    if (jpeg.openRAM(jpgBuf, len, jpegDraw)) {
-      jpeg.setPixelType(RGB565_BIG_ENDIAN);
-      jpeg.decode(0, 0, 0);
-      jpeg.close();
-    }
+    drawJpeg(len);
     client.write((uint8_t)'K');
     lastFrameMs = millis();
   } else if (millis() - lastFrameMs > 8000) {
@@ -330,6 +384,8 @@ void serviceClient() {
 
 // ---------- setup / loop ----------
 void setup() {
+  Serial.setRxBufferSize(16384);
+  Serial.setTimeout(1500);
   Serial.begin(115200);
   pinMode(PIN_BL, OUTPUT);
   digitalWrite(PIN_BL, HIGH);
@@ -360,16 +416,16 @@ void setup() {
 }
 
 void loop() {
-  improvPoll();
+  serialPoll();
   serviceClient();
   uint32_t now = millis();
   if (now - lastBeacon > 1000) {
     lastBeacon = now;
     sendBeacon();
   }
-  if (!streaming && now - lastIdleDraw > 1000) {
+  if (!streaming && !usbActive && now - lastIdleDraw > 1000) {
     lastIdleDraw = now;
     drawIdle(false);
   }
-  if (!streaming) delay(2);
+  if (!streaming && !usbActive) delay(2);
 }

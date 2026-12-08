@@ -2,7 +2,14 @@ package wtf.mohave.phonemirror;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.PendingIntent;
+import android.content.BroadcastReceiver;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
+import android.hardware.usb.UsbDevice;
+import android.hardware.usb.UsbManager;
+import android.net.Uri;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
@@ -26,6 +33,20 @@ public class MainActivity extends Activity {
     static final int REQ_CAPTURE = 41;
     static final int REQ_NOTIFY = 42;
     static final int BLUE = 0xFF1565FF;
+    static final String ACTION_USB_PERMISSION = "wtf.mohave.phonemirror.USB_PERMISSION";
+    static final String FLASHER_URL = "https://sudosilo.github.io/2026-12-08-blue-phonemirror/2026-12-08-blue-phonemirror-v1.html";
+
+    Button flashButton;
+    boolean usbReceiverOn = false;
+
+    final BroadcastReceiver usbReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context c, Intent i) {
+            if (ACTION_USB_PERMISSION.equals(i.getAction())) {
+                askNotifyThenCapture();
+            }
+        }
+    };
 
     TextView statusView;
     TextView deviceView;
@@ -40,6 +61,7 @@ public class MainActivity extends Activity {
             statusView.setText(MirrorService.status);
             deviceView.setText(MirrorService.deviceLine);
             startButton.setText(MirrorService.running ? "STOP" : "START");
+            flashButton.setAlpha(MirrorService.needsFlash ? 1f : 0.55f);
             ui.postDelayed(this, 400);
         }
     };
@@ -149,7 +171,23 @@ public class MainActivity extends Activity {
         qp.rightMargin = dp(24);
         root.addView(qualityButton, qp);
 
+        flashButton = makeButton("FLASH BOARD", Color.WHITE, BLUE);
+        FrameLayout.LayoutParams fp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(64));
+        fp.topMargin = dp(568);
+        fp.leftMargin = dp(24);
+        fp.rightMargin = dp(24);
+        root.addView(flashButton, fp);
+        flashButton.setOnClickListener(v -> startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(FLASHER_URL))));
+
         setContentView(root);
+
+        IntentFilter f = new IntentFilter(ACTION_USB_PERMISSION);
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(usbReceiver, f, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiver(usbReceiver, f);
+        }
+        usbReceiverOn = true;
 
         startButton.setOnClickListener(v -> {
             if (MirrorService.running) {
@@ -157,7 +195,7 @@ public class MainActivity extends Activity {
                 stop.setAction(MirrorService.ACTION_STOP);
                 startService(stop);
             } else {
-                askNotifyThenCapture();
+                startWithUsbCheck();
             }
         });
 
@@ -183,6 +221,25 @@ public class MainActivity extends Activity {
     String qualityLabel() {
         int q = MirrorService.quality;
         return q == 50 ? "QUALITY: FAST" : (q == 90 ? "QUALITY: SHARP" : "QUALITY: NORMAL");
+    }
+
+    void startWithUsbCheck() {
+        UsbDevice d = UsbLink.findBoard(this);
+        if (d != null && !UsbLink.hasPermission(this, d)) {
+            UsbManager um = (UsbManager) getSystemService(USB_SERVICE);
+            Intent pi = new Intent(ACTION_USB_PERMISSION);
+            pi.setPackage(getPackageName());
+            int flags = Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0;
+            um.requestPermission(d, PendingIntent.getBroadcast(this, 3, pi, flags));
+            return;
+        }
+        askNotifyThenCapture();
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (usbReceiverOn) unregisterReceiver(usbReceiver);
+        super.onDestroy();
     }
 
     void askNotifyThenCapture() {

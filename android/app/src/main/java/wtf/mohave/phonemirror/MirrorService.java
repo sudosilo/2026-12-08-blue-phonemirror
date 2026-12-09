@@ -151,14 +151,67 @@ public class MirrorService extends Service {
             }
         }, h);
 
-        reader = ImageReader.newInstance(capW, capH, PixelFormat.RGBA_8888, 2);
-        final int fw = capW;
-        final int fh = capH;
-        reader.setOnImageAvailableListener(r -> {
+        portW = capW;
+        portH = capH;
+        dpi = dm.densityDpi / 3;
+        captureHandler = h;
+        reader = makeReader(capW, capH);
+        boolean land = isLandscape();
+        if (land) {
+            reader.close();
+            reader = makeReader(capH, capW);
+        }
+        landscapeNow = land;
+        virtualDisplay = projection.createVirtualDisplay("phonemirror", reader.getWidth(), reader.getHeight(), dpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader.getSurface(), null, h);
+
+        DisplayManager dmgr = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
+        displayListener = new DisplayManager.DisplayListener() {
+            @Override public void onDisplayAdded(int id) { }
+            @Override public void onDisplayRemoved(int id) { }
+            @Override public void onDisplayChanged(int id) {
+                if (id == android.view.Display.DEFAULT_DISPLAY) applyOrientation();
+            }
+        };
+        dmgr.registerDisplayListener(displayListener, h);
+    }
+
+    int portW, portH, dpi;
+    Handler captureHandler;
+    boolean landscapeNow = false;
+    DisplayManager.DisplayListener displayListener;
+
+    boolean isLandscape() {
+        DisplayManager dmgr = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
+        android.view.Display d = dmgr.getDisplay(android.view.Display.DEFAULT_DISPLAY);
+        int r = d.getRotation();
+        return r == android.view.Surface.ROTATION_90 || r == android.view.Surface.ROTATION_270;
+    }
+
+    /** Swaps the capture between portrait and landscape when the phone turns. */
+    void applyOrientation() {
+        if (virtualDisplay == null || reader == null) return;
+        boolean land = isLandscape();
+        if (land == landscapeNow) return;
+        landscapeNow = land;
+        int w = land ? portH : portW;
+        int h = land ? portW : portH;
+        ImageReader old = reader;
+        reader = makeReader(w, h);
+        virtualDisplay.setSurface(reader.getSurface());
+        virtualDisplay.resize(w, h, dpi);
+        old.close();
+    }
+
+    ImageReader makeReader(int w, int h) {
+        ImageReader r = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2);
+        r.setOnImageAvailableListener(rd -> {
             Image img = null;
             try {
-                img = r.acquireLatestImage();
+                img = rd.acquireLatestImage();
                 if (img == null) return;
+                int fw = img.getWidth();
+                int fh = img.getHeight();
                 Image.Plane p = img.getPlanes()[0];
                 ByteBuffer buf = p.getBuffer();
                 int pixelStride = p.getPixelStride();
@@ -178,10 +231,8 @@ public class MirrorService extends Service {
             } finally {
                 if (img != null) img.close();
             }
-        }, h);
-
-        virtualDisplay = projection.createVirtualDisplay("phonemirror", capW, capH, dm.densityDpi / 3,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader.getSurface(), null, h);
+        }, captureHandler);
+        return r;
     }
 
     String[] discover() {
@@ -256,6 +307,9 @@ public class MirrorService extends Service {
     }
 
     byte[] encode(Bitmap src) {
+        boolean land = src.getWidth() > src.getHeight();
+        int targetW = land ? Math.max(this.targetW, this.targetH) : Math.min(this.targetW, this.targetH);
+        int targetH = land ? Math.min(this.targetW, this.targetH) : Math.max(this.targetW, this.targetH);
         Bitmap out = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888);
         Canvas c = new Canvas(out);
         c.drawColor(fillMode ? Color.BLACK : 0xFF1565FF);
@@ -414,6 +468,10 @@ public class MirrorService extends Service {
         deviceLine = "";
         synchronized (frameLock) {
             frameLock.notifyAll();
+        }
+        if (displayListener != null) {
+            ((DisplayManager) getSystemService(Context.DISPLAY_SERVICE)).unregisterDisplayListener(displayListener);
+            displayListener = null;
         }
         if (virtualDisplay != null) {
             virtualDisplay.release();

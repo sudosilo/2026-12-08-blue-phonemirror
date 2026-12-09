@@ -38,7 +38,7 @@ public class MainActivity extends Activity {
 
     Button flashButton;
     Button wifiButton;
-    static final int BUNDLED_FW = 2;
+    static final int BUNDLED_FW = 3;
     static volatile boolean wifiBusy = false;
     boolean usbReceiverOn = false;
 

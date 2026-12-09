@@ -11,7 +11,7 @@
 #include <JPEGDEC.h>
 
 #define FW_NAME "2026-12-08-blue-phonemirror"
-#define FW_VERSION "2"
+#define FW_VERSION "3"
 
 #define PIN_MOSI 6
 #define PIN_SCLK 7
@@ -51,6 +51,15 @@ String staPass;
 bool streaming = false;
 bool framesShown = false;  // once a phone frame is on screen, it stays until the next one
 uint32_t bootDownMs = 0;
+uint8_t curRot = 0;      // 0 portrait, 1 or 3 landscape
+bool flipLand = false;   // long press BOOT turns landscape the other way
+
+void setRot(uint8_t r) {
+  if (r == curRot) return;
+  curRot = r;
+  gfx->setRotation(r);
+  gfx->fillScreen(BLACK565);
+}
 uint32_t lastBeacon = 0;
 uint32_t lastFrameMs = 0;
 uint32_t lastIdleDraw = 0;
@@ -77,6 +86,7 @@ void drawIdle(bool force) {
   String key = staIp + "|" + staSsid + "|" + String(client && client.connected());
   if (!force && key == lastIdleKey) return;
   lastIdleKey = key;
+  setRot(0);
 
   gfx->fillScreen(WHITE565);
   gfx->fillRect(0, 0, SCREEN_W, 44, BLUE565);
@@ -262,6 +272,8 @@ uint32_t lastUsbFrame = 0;
 void drawJpeg(uint32_t len) {
   framesShown = true;
   if (jpeg.openRAM(jpgBuf, len, jpegDraw)) {
+    bool land = jpeg.getWidth() > jpeg.getHeight();
+    setRot(land ? (flipLand ? 3 : 1) : 0);
     jpeg.setPixelType(RGB565_BIG_ENDIAN);
     jpeg.decode(0, 0, 0);
     jpeg.close();
@@ -402,6 +414,7 @@ void setup() {
   prefs.begin("phonemirror", false);
   staSsid = prefs.getString("ssid", "");
   staPass = prefs.getString("pass", "");
+  flipLand = prefs.getBool("flip", false);
 
   uint64_t mac = ESP.getEfuseMac();
   char suffix[8];
@@ -431,7 +444,12 @@ void loop() {
   if (digitalRead(PIN_BOOT) == LOW) {
     if (bootDownMs == 0) bootDownMs = now;
   } else if (bootDownMs != 0) {
-    if (now - bootDownMs > 40) {
+    uint32_t held = now - bootDownMs;
+    if (held > 1000) {
+      flipLand = !flipLand;
+      prefs.putBool("flip", flipLand);
+      if (curRot != 0) setRot(flipLand ? 3 : 1);
+    } else if (held > 40) {
       framesShown = false;
       drawIdle(true);
     }

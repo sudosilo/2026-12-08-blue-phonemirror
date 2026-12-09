@@ -37,6 +37,9 @@ public class MainActivity extends Activity {
     static final String FLASHER_URL = "https://sudosilo.github.io/2026-12-08-blue-phonemirror/2026-12-08-blue-phonemirror-v1.html";
 
     Button flashButton;
+    Button wifiButton;
+    static final int BUNDLED_FW = 2;
+    static volatile boolean wifiBusy = false;
     boolean usbReceiverOn = false;
 
     final BroadcastReceiver usbReceiver = new BroadcastReceiver() {
@@ -192,6 +195,14 @@ public class MainActivity extends Activity {
             FlashJob.start(this);
         });
 
+        wifiButton = makeButton("BOARD WIFI", Color.WHITE, BLUE);
+        FrameLayout.LayoutParams wp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(64));
+        wp.topMargin = dp(652);
+        wp.leftMargin = dp(24);
+        wp.rightMargin = dp(24);
+        root.addView(wifiButton, wp);
+        wifiButton.setOnClickListener(v -> startWifiSetup());
+
         setContentView(root);
 
         IntentFilter f = new IntentFilter(ACTION_USB_PERMISSION);
@@ -294,7 +305,7 @@ public class MainActivity extends Activity {
 
     /** Looks at a plugged in board and says whether it needs the firmware. */
     void checkBoard() {
-        if (checking || FlashJob.running || MirrorService.running) return;
+        if (checking || FlashJob.running || MirrorService.running || wifiBusy) return;
         UsbDevice d = UsbLink.findBoard(this);
         if (d == null) return;
         if (!UsbLink.hasPermission(this, d)) {
@@ -317,6 +328,9 @@ public class MainActivity extends Activity {
                 if (hi == null) {
                     MirrorService.needsFlash = true;
                     MirrorService.status = "Board connected. It needs the Phone Mirror firmware. Tap FLASH BOARD.";
+                } else if (fwVersion(hi) < BUNDLED_FW) {
+                    MirrorService.needsFlash = true;
+                    MirrorService.status = "Board connected. A firmware update is ready. Tap FLASH BOARD.";
                 } else {
                     MirrorService.needsFlash = false;
                     MirrorService.status = "Board connected and ready. Tap START.";
@@ -325,6 +339,131 @@ public class MainActivity extends Activity {
                 checking = false;
             }
         }, "mirror-check").start();
+    }
+
+    static int fwVersion(String hello) {
+        try {
+            return Integer.parseInt(hello.split(" ")[1]);
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    void startWifiSetup() {
+        if (wifiBusy || FlashJob.running) return;
+        UsbDevice d = UsbLink.findBoard(this);
+        if (d == null) {
+            MirrorService.status = "Plug the board into this phone with the USB-C cable, then tap BOARD WIFI.";
+            return;
+        }
+        if (!UsbLink.hasPermission(this, d)) {
+            UsbManager um = (UsbManager) getSystemService(USB_SERVICE);
+            Intent pi = new Intent(ACTION_USB_PERMISSION);
+            pi.setPackage(getPackageName());
+            pi.putExtra("flash", true);
+            int flags = Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0;
+            um.requestPermission(d, PendingIntent.getBroadcast(this, 6, pi, flags));
+            MirrorService.status = "Tap OK to let Phone Mirror use the board, then tap BOARD WIFI.";
+            return;
+        }
+        if (MirrorService.running) {
+            Intent stop = new Intent(this, MirrorService.class);
+            stop.setAction(MirrorService.ACTION_STOP);
+            startService(stop);
+        }
+        wifiBusy = true;
+        MirrorService.status = "The board is scanning for WiFi...";
+        new Thread(() -> {
+            UsbLink l = null;
+            try {
+                Thread.sleep(400);
+                l = UsbLink.open(this);
+                if (l == null) {
+                    MirrorService.status = "Could not open the board. Unplug it, plug it back in, and tap BOARD WIFI.";
+                    return;
+                }
+                String hi = l.hello();
+                if (hi == null || fwVersion(hi) < BUNDLED_FW) {
+                    MirrorService.status = "Tap FLASH BOARD first, then BOARD WIFI.";
+                    return;
+                }
+                java.util.ArrayList<String[]> rows = new WifiSetup(l).scan();
+                l.close();
+                l = null;
+                if (rows.isEmpty()) {
+                    MirrorService.status = "The board found no WiFi networks. Tap BOARD WIFI to scan again.";
+                    return;
+                }
+                MirrorService.status = "Pick a network for the board.";
+                ui.post(() -> showNetworks(rows));
+            } catch (Exception e) {
+                MirrorService.status = "WiFi scan failed. Tap BOARD WIFI to try again.";
+            } finally {
+                if (l != null) l.close();
+                wifiBusy = false;
+            }
+        }, "mirror-wifi").start();
+    }
+
+    void showNetworks(java.util.ArrayList<String[]> rows) {
+        String[] names = new String[rows.size()];
+        for (int i = 0; i < rows.size(); i++) {
+            String[] r = rows.get(i);
+            int rssi = 0;
+            try {
+                rssi = Integer.parseInt(r[1]);
+            } catch (Exception ignored) {
+            }
+            String bars = rssi > -60 ? "strong" : (rssi > -75 ? "good" : "weak");
+            names[i] = r[0] + "   (" + bars + ("YES".equals(r[2]) ? ", locked)" : ", open)");
+        }
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("Board WiFi")
+                .setItems(names, (dlg, which) -> askPassword(rows.get(which)[0], "YES".equals(rows.get(which)[2])))
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    void askPassword(String ssid, boolean locked) {
+        if (!locked) {
+            joinWifi(ssid, "");
+            return;
+        }
+        android.widget.EditText input = new android.widget.EditText(this);
+        input.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
+        input.setHint("Password");
+        android.widget.FrameLayout box = new android.widget.FrameLayout(this);
+        box.setPadding(dp(20), dp(8), dp(20), 0);
+        box.addView(input);
+        new android.app.AlertDialog.Builder(this)
+                .setTitle(ssid)
+                .setView(box)
+                .setPositiveButton("JOIN", (dlg, w) -> joinWifi(ssid, input.getText().toString()))
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    void joinWifi(String ssid, String pass) {
+        if (wifiBusy) return;
+        wifiBusy = true;
+        MirrorService.status = "The board is joining " + ssid + "...";
+        new Thread(() -> {
+            UsbLink l = null;
+            try {
+                l = UsbLink.open(this);
+                if (l == null) {
+                    MirrorService.status = "Could not open the board. Tap BOARD WIFI to try again.";
+                    return;
+                }
+                String err = new WifiSetup(l).connect(ssid, pass);
+                MirrorService.status = err == null
+                        ? "The board joined " + ssid + ". Its screen shows its address. Tap START to mirror."
+                        : err;
+            } finally {
+                if (l != null) l.close();
+                wifiBusy = false;
+            }
+        }, "mirror-wifi-join").start();
     }
 
     @Override

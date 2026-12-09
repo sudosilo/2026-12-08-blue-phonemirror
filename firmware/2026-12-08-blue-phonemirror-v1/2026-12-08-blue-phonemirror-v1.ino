@@ -11,7 +11,7 @@
 #include <JPEGDEC.h>
 
 #define FW_NAME "2026-12-08-blue-phonemirror"
-#define FW_VERSION "1"
+#define FW_VERSION "2"
 
 #define PIN_MOSI 6
 #define PIN_SCLK 7
@@ -20,6 +20,7 @@
 #define PIN_RST 21
 #define PIN_BL 22
 #define PIN_LED 8
+#define PIN_BOOT 9
 
 #define SCREEN_W 172
 #define SCREEN_H 320
@@ -48,6 +49,8 @@ String apName;
 String staSsid;
 String staPass;
 bool streaming = false;
+bool framesShown = false;  // once a phone frame is on screen, it stays until the next one
+uint32_t bootDownMs = 0;
 uint32_t lastBeacon = 0;
 uint32_t lastFrameMs = 0;
 uint32_t lastIdleDraw = 0;
@@ -178,6 +181,7 @@ void improvHandle(const uint8_t *data, uint8_t len) {
     String ssid((const char *)(data + 3), sl);
     String pass((const char *)(data + 4 + sl), pl);
     improvState(ST_PROVISIONING);
+    framesShown = false;
     staSsid = ssid;
     staPass = pass;
     WiFi.disconnect();
@@ -256,6 +260,7 @@ bool usbActive = false;
 uint32_t lastUsbFrame = 0;
 
 void drawJpeg(uint32_t len) {
+  framesShown = true;
   if (jpeg.openRAM(jpgBuf, len, jpegDraw)) {
     jpeg.setPixelType(RGB565_BIG_ENDIAN);
     jpeg.decode(0, 0, 0);
@@ -307,7 +312,7 @@ void serialPoll() {
   if (usbActive && millis() - lastUsbFrame > 3000) {
     usbActive = false;
     led(0, 0, 0);
-    drawIdle(true);
+    if (!framesShown) drawIdle(true);
   }
 }
 
@@ -350,7 +355,7 @@ void endStream() {
   if (client) client.stop();
   streaming = false;
   led(0, 0, 0);
-  drawIdle(true);
+  if (!framesShown) drawIdle(true);
 }
 
 void serviceClient() {
@@ -363,8 +368,6 @@ void serviceClient() {
       streaming = true;
       lastFrameMs = millis();
       led(0, 0, 40);
-      gfx->fillScreen(WHITE565);
-      centerText("CONNECTED", SCREEN_H / 2 - 8, 2, BLUE565);
     }
     return;
   }
@@ -387,6 +390,7 @@ void setup() {
   Serial.setRxBufferSize(16384);
   Serial.setTimeout(1500);
   Serial.begin(115200);
+  pinMode(PIN_BOOT, INPUT_PULLUP);
   pinMode(PIN_BL, OUTPUT);
   digitalWrite(PIN_BL, HIGH);
   gfx->begin(40000000);
@@ -406,7 +410,7 @@ void setup() {
 
   WiFi.mode(WIFI_AP_STA);
   WiFi.setSleep(false);
-  WiFi.softAP(apName.c_str(), AP_PASS);
+  WiFi.softAP(apName.c_str(), AP_PASS, 6);
   if (staSsid.length()) WiFi.begin(staSsid.c_str(), staPass.c_str());
 
   server.begin();
@@ -423,7 +427,17 @@ void loop() {
     lastBeacon = now;
     sendBeacon();
   }
-  if (!streaming && !usbActive && now - lastIdleDraw > 1000) {
+  // BOOT button shows the info screen on demand
+  if (digitalRead(PIN_BOOT) == LOW) {
+    if (bootDownMs == 0) bootDownMs = now;
+  } else if (bootDownMs != 0) {
+    if (now - bootDownMs > 40) {
+      framesShown = false;
+      drawIdle(true);
+    }
+    bootDownMs = 0;
+  }
+  if (!streaming && !usbActive && !framesShown && now - lastIdleDraw > 1000) {
     lastIdleDraw = now;
     drawIdle(false);
   }

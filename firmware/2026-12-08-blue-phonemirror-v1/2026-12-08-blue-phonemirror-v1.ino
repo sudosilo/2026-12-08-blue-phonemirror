@@ -11,7 +11,7 @@
 #include <JPEGDEC.h>
 
 #define FW_NAME "2026-12-08-blue-phonemirror"
-#define FW_VERSION "3"
+#define FW_VERSION "4"
 
 #define PIN_MOSI 6
 #define PIN_SCLK 7
@@ -289,6 +289,8 @@ void handleUsbPacket() {
     Serial.print(SCREEN_W);
     Serial.print(" ");
     Serial.print(SCREEN_H);
+    Serial.print(" ");
+    Serial.print(WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : String("0"));
     Serial.print("\n");
     Serial.flush();
     return;

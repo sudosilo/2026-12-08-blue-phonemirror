@@ -247,7 +247,7 @@ public class MirrorService extends Service {
             sock.setBroadcast(true);
             sock.bind(new InetSocketAddress(BEACON_PORT));
             sock.setSoTimeout(800);
-            long end = System.currentTimeMillis() + 3500;
+            long end = System.currentTimeMillis() + 2000;
             byte[] b = new byte[256];
             while (System.currentTimeMillis() < end && !stopFlag) {
                 DatagramPacket pk = new DatagramPacket(b, b.length);
@@ -285,6 +285,11 @@ public class MirrorService extends Service {
         }
         String last = prefs.getString("lastIp", "");
         if (!last.isEmpty() && !tries.contains(last)) tries.add(last);
+        if (found == null) {
+            status = "Searching this WiFi for the tiny screen...";
+            String hit = scanSubnet();
+            if (hit != null && !tries.contains(hit)) tries.add(0, hit);
+        }
         if (!tries.contains(AP_IP)) tries.add(AP_IP);
 
         for (String ip : tries) {
@@ -301,9 +306,67 @@ public class MirrorService extends Service {
             } catch (Exception ignored) {
             }
         }
-        status = "Tiny screen not found. Plug it into this phone with a USB-C cable. Retrying...";
+        status = "Tiny screen not found on this WiFi. Plug it into this phone with the USB-C cable and tap BOARD WIFI. Retrying...";
         deviceLine = "";
         return null;
+    }
+
+    /** Saves the board's WiFi address from its USB greeting so WiFi mode knows where to look. */
+    static void rememberIp(Context ctx, String hello) {
+        if (hello == null) return;
+        String[] p = hello.split(" ");
+        if (p.length >= 5 && p[4].contains(".")) {
+            ctx.getSharedPreferences("mirror", MODE_PRIVATE).edit().putString("lastIp", p[4]).apply();
+        }
+    }
+
+    /** Knocks on the frame port of every address on the phone's WiFi network and returns the one that answers. */
+    String scanSubnet() {
+        String base = null;
+        int self = -1;
+        try {
+            android.net.ConnectivityManager cm = (android.net.ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            for (android.net.Network n : cm.getAllNetworks()) {
+                android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(n);
+                if (caps == null || !caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)) continue;
+                android.net.LinkProperties lp = cm.getLinkProperties(n);
+                if (lp == null) continue;
+                for (android.net.LinkAddress la : lp.getLinkAddresses()) {
+                    if (la.getAddress() instanceof java.net.Inet4Address) {
+                        byte[] a = la.getAddress().getAddress();
+                        base = (a[0] & 0xFF) + "." + (a[1] & 0xFF) + "." + (a[2] & 0xFF) + ".";
+                        self = a[3] & 0xFF;
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        if (base == null) return null;
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(48);
+        java.util.concurrent.ExecutorCompletionService<String> ecs = new java.util.concurrent.ExecutorCompletionService<>(pool);
+        int jobs = 0;
+        for (int i = 1; i < 255; i++) {
+            if (i == self) continue;
+            final String ip = base + i;
+            ecs.submit(() -> {
+                try (Socket s = new Socket()) {
+                    s.connect(new InetSocketAddress(ip, FRAME_PORT), 600);
+                    return ip;
+                } catch (Exception e) {
+                    return null;
+                }
+            });
+            jobs++;
+        }
+        String hit = null;
+        try {
+            for (int i = 0; i < jobs && hit == null && !stopFlag; i++) {
+                hit = ecs.take().get();
+            }
+        } catch (Exception ignored) {
+        }
+        pool.shutdownNow();
+        return hit;
     }
 
     byte[] encode(Bitmap src) {
@@ -377,6 +440,7 @@ public class MirrorService extends Service {
                 return;
             }
             needsFlash = false;
+            rememberIp(this, hi);
             String[] parts = hi.split(" ");
             if (parts.length >= 4) {
                 try {

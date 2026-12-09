@@ -38,7 +38,7 @@ public class MainActivity extends Activity {
 
     Button flashButton;
     Button wifiButton;
-    static final int BUNDLED_FW = 3;
+    static final int BUNDLED_FW = 4;
     static volatile boolean wifiBusy = false;
     boolean usbReceiverOn = false;
 
@@ -324,6 +324,7 @@ public class MainActivity extends Activity {
                 if (l == null) return;
                 String hi = l.hello();
                 l.close();
+                MirrorService.rememberIp(this, hi);
                 if (FlashJob.running || MirrorService.running) return;
                 if (hi == null) {
                     MirrorService.needsFlash = true;
@@ -456,6 +457,7 @@ public class MainActivity extends Activity {
                     return;
                 }
                 String err = new WifiSetup(l).connect(ssid, pass);
+                if (err == null) MirrorService.rememberIp(this, l.hello());
                 MirrorService.status = err == null
                         ? "The board joined " + ssid + ". Its screen shows its address. Tap START to mirror."
                         : err;

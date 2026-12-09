@@ -43,6 +43,11 @@ public class MainActivity extends Activity {
         @Override
         public void onReceive(Context c, Intent i) {
             if (ACTION_USB_PERMISSION.equals(i.getAction())) {
+                if (i.getBooleanExtra("flash", false)) return;
+                if (i.getBooleanExtra("check", false)) {
+                    checkBoard();
+                    return;
+                }
                 askNotifyThenCapture();
             }
         }
@@ -61,7 +66,7 @@ public class MainActivity extends Activity {
             statusView.setText(MirrorService.status);
             deviceView.setText(MirrorService.deviceLine);
             startButton.setText(MirrorService.running ? "STOP" : "START");
-            flashButton.setAlpha(MirrorService.needsFlash ? 1f : 0.55f);
+            flashButton.setText(FlashJob.running ? "FLASHING..." : "FLASH BOARD");
             ui.postDelayed(this, 400);
         }
     };
@@ -177,7 +182,15 @@ public class MainActivity extends Activity {
         fp.leftMargin = dp(24);
         fp.rightMargin = dp(24);
         root.addView(flashButton, fp);
-        flashButton.setOnClickListener(v -> startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(FLASHER_URL))));
+        flashButton.setOnClickListener(v -> {
+            if (FlashJob.running) return;
+            if (MirrorService.running) {
+                Intent stop = new Intent(this, MirrorService.class);
+                stop.setAction(MirrorService.ACTION_STOP);
+                startService(stop);
+            }
+            FlashJob.start(this);
+        });
 
         setContentView(root);
 
@@ -277,10 +290,55 @@ public class MainActivity extends Activity {
         startForegroundService(svc);
     }
 
+    static volatile boolean checking = false;
+
+    /** Looks at a plugged in board and says whether it needs the firmware. */
+    void checkBoard() {
+        if (checking || FlashJob.running || MirrorService.running) return;
+        UsbDevice d = UsbLink.findBoard(this);
+        if (d == null) return;
+        if (!UsbLink.hasPermission(this, d)) {
+            UsbManager um = (UsbManager) getSystemService(USB_SERVICE);
+            Intent pi = new Intent(ACTION_USB_PERMISSION);
+            pi.setPackage(getPackageName());
+            pi.putExtra("check", true);
+            int flags = Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0;
+            um.requestPermission(d, PendingIntent.getBroadcast(this, 5, pi, flags));
+            return;
+        }
+        checking = true;
+        new Thread(() -> {
+            try {
+                UsbLink l = UsbLink.open(this);
+                if (l == null) return;
+                String hi = l.hello();
+                l.close();
+                if (FlashJob.running || MirrorService.running) return;
+                if (hi == null) {
+                    MirrorService.needsFlash = true;
+                    MirrorService.status = "Board connected. It needs the Phone Mirror firmware. Tap FLASH BOARD.";
+                } else {
+                    MirrorService.needsFlash = false;
+                    MirrorService.status = "Board connected and ready. Tap START.";
+                }
+            } finally {
+                checking = false;
+            }
+        }, "mirror-check").start();
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        ui.postDelayed(this::checkBoard, 600);
+    }
+
     @Override
     protected void onResume() {
         super.onResume();
+        getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         ui.post(refresh);
+        ui.postDelayed(this::checkBoard, 600);
     }
 
     @Override

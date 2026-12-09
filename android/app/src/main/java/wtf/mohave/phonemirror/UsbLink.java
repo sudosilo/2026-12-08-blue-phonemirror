@@ -17,6 +17,7 @@ public class UsbLink {
 
     UsbDeviceConnection conn;
     UsbInterface intf;
+    UsbInterface ctrlIntf;
     UsbEndpoint in;
     UsbEndpoint out;
     final byte[] rx = new byte[512];
@@ -59,12 +60,20 @@ public class UsbLink {
             }
         }
         if (link.intf == null) return null;
+        for (int i = 0; i < d.getInterfaceCount(); i++) {
+            UsbInterface f = d.getInterface(i);
+            if (f.getInterfaceClass() == UsbConstants.USB_CLASS_COMM) {
+                link.ctrlIntf = f;
+                break;
+            }
+        }
         link.conn = um.openDevice(d);
         if (link.conn == null) return null;
         if (!link.conn.claimInterface(link.intf, true)) {
             link.conn.close();
             return null;
         }
+        if (link.ctrlIntf != null) link.conn.claimInterface(link.ctrlIntf, true);
         return link;
     }
 
@@ -118,9 +127,25 @@ public class UsbLink {
         return false;
     }
 
+    /** Sets the virtual DTR and RTS lines; on this board they drive reset and the boot pin. */
+    boolean setLines(boolean dtr, boolean rts) {
+        int value = (dtr ? 1 : 0) | (rts ? 2 : 0);
+        int index = ctrlIntf != null ? ctrlIntf.getId() : 0;
+        return conn.controlTransfer(0x21, 0x22, value, index, null, 0, 1000) >= 0;
+    }
+
+    /** Reads raw bytes from the board; returns the count or a negative number on timeout. */
+    int read(byte[] buf, int timeoutMs) {
+        return conn.bulkTransfer(in, buf, buf.length, timeoutMs);
+    }
+
     void close() {
         try {
             conn.releaseInterface(intf);
+        } catch (Exception ignored) {
+        }
+        try {
+            if (ctrlIntf != null) conn.releaseInterface(ctrlIntf);
         } catch (Exception ignored) {
         }
         try {

@@ -28,6 +28,8 @@ import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
+import java.util.ArrayList;
+
 public class MainActivity extends Activity {
 
     static final int REQ_CAPTURE = 41;
@@ -38,7 +40,7 @@ public class MainActivity extends Activity {
 
     Button flashButton;
     Button wifiButton;
-    static final int BUNDLED_FW = 4;
+    static final int BUNDLED_FW = 5;
     static volatile boolean wifiBusy = false;
     boolean usbReceiverOn = false;
 
@@ -203,6 +205,31 @@ public class MainActivity extends Activity {
         root.addView(wifiButton, wp);
         wifiButton.setOnClickListener(v -> startWifiSetup());
 
+        // menu button in the upper left; the menu opens as an overlay so nothing on the page moves
+        TextView menuBtn = new TextView(this);
+        menuBtn.setText("\u2261");
+        menuBtn.setTextColor(Color.WHITE);
+        menuBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 36);
+        menuBtn.setGravity(Gravity.CENTER);
+        FrameLayout.LayoutParams mbp = new FrameLayout.LayoutParams(dp(64), dp(76));
+        root.addView(menuBtn, mbp);
+        menuBtn.setOnClickListener(v -> openMenu());
+
+        overlay = new FrameLayout(this);
+        overlay.setBackgroundColor(0x66000000);
+        overlay.setVisibility(android.view.View.GONE);
+        overlay.setOnClickListener(v -> overlay.setVisibility(android.view.View.GONE));
+        android.widget.ScrollView scroll = new android.widget.ScrollView(this);
+        scroll.setBackgroundColor(Color.WHITE);
+        scroll.setOnClickListener(v -> { });
+        panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setPadding(dp(16), dp(16), dp(16), dp(32));
+        scroll.addView(panel);
+        int pw = (int) (getResources().getDisplayMetrics().widthPixels * 0.86f);
+        overlay.addView(scroll, new FrameLayout.LayoutParams(pw, ViewGroup.LayoutParams.MATCH_PARENT));
+        root.addView(overlay, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
         setContentView(root);
 
         IntentFilter f = new IntentFilter(ACTION_USB_PERMISSION);
@@ -340,6 +367,178 @@ public class MainActivity extends Activity {
                 checking = false;
             }
         }, "mirror-check").start();
+    }
+
+    FrameLayout overlay;
+    LinearLayout panel;
+    static volatile boolean finding = false;
+
+    void openMenu() {
+        buildMenu();
+        overlay.setVisibility(android.view.View.VISIBLE);
+    }
+
+    TextView label(String t, int sp, int color, boolean bold) {
+        TextView v = new TextView(this);
+        v.setText(t);
+        v.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
+        v.setTextColor(color);
+        if (bold) v.setTypeface(Typeface.DEFAULT_BOLD);
+        v.setPadding(0, dp(10), 0, dp(4));
+        return v;
+    }
+
+    Button small(String t, boolean on) {
+        Button b = makeButton(t, on ? BLUE : Color.WHITE, on ? Color.WHITE : BLUE);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        b.setPadding(dp(6), 0, dp(6), 0);
+        return b;
+    }
+
+    LinearLayout.LayoutParams full(int h) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(h));
+        lp.topMargin = dp(8);
+        return lp;
+    }
+
+    LinearLayout rowOf(android.view.View... vs) {
+        LinearLayout r = new LinearLayout(this);
+        r.setOrientation(LinearLayout.HORIZONTAL);
+        for (android.view.View v : vs) {
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(52), 1f);
+            lp.rightMargin = dp(6);
+            r.addView(v, lp);
+        }
+        return r;
+    }
+
+    /** Builds the SCREENS menu from the saved layout. */
+    void buildMenu() {
+        panel.removeAllViews();
+        panel.addView(label("SCREENS", 24, BLUE, true));
+        String mode = Boards.mode(this);
+        panel.addView(label("What the boards show", 14, Color.DKGRAY, false));
+        String[][] modes = {{Boards.MODE_ONE, "ONE SCREEN"}, {Boards.MODE_WALL, "WALL (ONE BIG SCREEN)"}, {Boards.MODE_ALL, "SAME ON EVERY BOARD"}};
+        for (String[] m : modes) {
+            Button b = small(m[1], m[0].equals(mode));
+            b.setOnClickListener(v -> {
+                Boards.setMode(this, m[0]);
+                buildMenu();
+            });
+            panel.addView(b, full(52));
+        }
+
+        Button find = small(finding ? "SEARCHING..." : "FIND BOARDS", false);
+        find.setOnClickListener(v -> {
+            if (finding) return;
+            finding = true;
+            buildMenu();
+            MirrorService.status = "Searching this WiFi for boards...";
+            new Thread(() -> {
+                ArrayList<Boards.Board> got = Boards.find(this);
+                finding = false;
+                MirrorService.status = got.isEmpty()
+                        ? "No boards found on this WiFi. Put each board on WiFi with BOARD WIFI first."
+                        : "Found " + got.size() + (got.size() == 1 ? " board." : " boards.");
+                ui.post(this::buildMenu);
+            }, "mirror-find").start();
+        });
+        panel.addView(label("Boards", 18, BLUE, true));
+        panel.addView(find, full(52));
+
+        ArrayList<String> order = Boards.order(this);
+        java.util.LinkedHashMap<String, String> known = Boards.known(this);
+        int cols = Boards.cols(this);
+        if (order.isEmpty()) {
+            panel.addView(label("No boards yet. Each board shows its ID at the bottom of its info screen (press BOOT).", 14, Color.DKGRAY, false));
+        } else {
+            panel.addView(label("Wall order runs left to right, then down. Top of the list is the top left board.", 14, Color.DKGRAY, false));
+        }
+        for (int i = 0; i < order.size(); i++) {
+            final int idx = i;
+            String id = order.get(i);
+            String spot = "row " + (i / cols + 1) + ", spot " + (i % cols + 1);
+            panel.addView(label("ID " + id + "   " + spot + "   " + (known.containsKey(id) ? known.get(id) : ""), 15, Color.BLACK, true));
+            Button up = small("UP", false);
+            up.setOnClickListener(v -> {
+                if (idx == 0) return;
+                ArrayList<String> o = Boards.order(this);
+                java.util.Collections.swap(o, idx, idx - 1);
+                Boards.setOrder(this, o);
+                buildMenu();
+            });
+            Button down = small("DOWN", false);
+            down.setOnClickListener(v -> {
+                ArrayList<String> o = Boards.order(this);
+                if (idx >= o.size() - 1) return;
+                java.util.Collections.swap(o, idx, idx + 1);
+                Boards.setOrder(this, o);
+                buildMenu();
+            });
+            boolean fl = Boards.flipped(this, id);
+            Button flip = small(fl ? "FLIPPED" : "FLIP", fl);
+            flip.setOnClickListener(v -> {
+                Boards.setFlipped(this, id, !Boards.flipped(this, id));
+                buildMenu();
+            });
+            Button drop = small("REMOVE", false);
+            drop.setOnClickListener(v -> {
+                ArrayList<String> o = Boards.order(this);
+                o.remove(id);
+                Boards.setOrder(this, o);
+                buildMenu();
+            });
+            panel.addView(rowOf(up, down, flip, drop));
+        }
+
+        panel.addView(label("Wall shape", 18, BLUE, true));
+        TextView colsLabel = label("Boards across: " + cols, 16, Color.BLACK, false);
+        Button cm = small("FEWER", false);
+        cm.setOnClickListener(v -> { Boards.setCols(this, Boards.cols(this) - 1); buildMenu(); });
+        Button cp = small("MORE", false);
+        cp.setOnClickListener(v -> { Boards.setCols(this, Boards.cols(this) + 1); buildMenu(); });
+        panel.addView(colsLabel);
+        panel.addView(rowOf(cm, cp));
+
+        boolean wide = Boards.wide(this);
+        panel.addView(label("Each board sits", 16, Color.BLACK, false));
+        Button bw = small("SIDEWAYS", wide);
+        bw.setOnClickListener(v -> { Boards.setWide(this, true); buildMenu(); });
+        Button bt = small("UPRIGHT", !wide);
+        bt.setOnClickListener(v -> { Boards.setWide(this, false); buildMenu(); });
+        panel.addView(rowOf(bw, bt));
+
+        int gap = Boards.gap(this);
+        panel.addView(label("Edge gap between boards: " + gap, 16, Color.BLACK, false));
+        Button gm = small("SMALLER", false);
+        gm.setOnClickListener(v -> { Boards.setGap(this, Boards.gap(this) - 2); buildMenu(); });
+        Button gp = small("BIGGER", false);
+        gp.setOnClickListener(v -> { Boards.setGap(this, Boards.gap(this) + 2); buildMenu(); });
+        panel.addView(rowOf(gm, gp));
+
+        panel.addView(label("Rainbow Run", 18, BLUE, true));
+        panel.addView(label("Every board draws its own slice of one runner using the wall shape above. The phone only sends the clock.", 14, Color.DKGRAY, false));
+        Button rr = small(Boards.rainbowOn ? "STOP RAINBOW RUN" : "START RAINBOW RUN", Boards.rainbowOn);
+        rr.setOnClickListener(v -> {
+            if (Boards.rainbowOn) {
+                Boards.rainbowOn = false;
+                MirrorService.status = "Rainbow Run stopped.";
+            } else {
+                if (MirrorService.running) {
+                    Intent stop = new Intent(this, MirrorService.class);
+                    stop.setAction(MirrorService.ACTION_STOP);
+                    startService(stop);
+                }
+                Boards.startRainbow(this);
+                MirrorService.status = "Rainbow Run is running on the wall.";
+            }
+            ui.postDelayed(this::buildMenu, 300);
+        });
+        panel.addView(rr, full(52));
+
+        Button close = small("CLOSE", false);
+        close.setOnClickListener(v -> overlay.setVisibility(android.view.View.GONE));
+        panel.addView(close, full(52));
     }
 
     static int fwVersion(String hello) {

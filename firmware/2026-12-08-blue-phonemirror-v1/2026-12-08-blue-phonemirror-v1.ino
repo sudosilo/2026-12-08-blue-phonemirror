@@ -11,7 +11,7 @@
 #include <JPEGDEC.h>
 
 #define FW_NAME "2026-12-08-blue-phonemirror"
-#define FW_VERSION "4"
+#define FW_VERSION "5"
 
 #define PIN_MOSI 6
 #define PIN_SCLK 7
@@ -28,7 +28,9 @@
 #define FRAME_PORT 8686
 #define BEACON_PORT 8687
 #define AP_PASS "bluemirror"
-#define MAX_JPEG (96 * 1024)
+#define MAX_JPEG (64 * 1024)
+#define WALL_PORT 8688
+#define CHUNK 1400
 
 #define BLUE565 0x1C9F
 #define WHITE565 0xFFFF
@@ -45,6 +47,9 @@ WiFiClient client;
 WiFiUDP udp;
 
 uint8_t *jpgBuf = nullptr;
+uint16_t *fb = nullptr;      // off-screen frame so a whole wall of boards can flip at once
+int fbW = SCREEN_W, fbH = SCREEN_H;
+String boardId;
 String apName;
 String staSsid;
 String staPass;
@@ -93,6 +98,7 @@ void drawIdle(bool force) {
   gfx->fillRect(0, 44, SCREEN_W, 3, BLACK565);
   centerText("PHONE", 6, 2, WHITE565);
   centerText("MIRROR", 24, 2, WHITE565);
+  gfx->fillRect(0, SCREEN_H - 40, SCREEN_W, 34, WHITE565);
 
   int y = 62;
   centerText("HOTSPOT", y, 1, BLUE565); y += 12;
@@ -117,12 +123,33 @@ void drawIdle(bool force) {
   centerText("by USB, open app", y + 28, 1, BLACK565);
   centerText("and tap START", y + 42, 1, BLUE565);
 
+  centerText("ID " + boardId, SCREEN_H - 36, 3, BLUE565);
   gfx->fillRect(0, SCREEN_H - 6, SCREEN_W, 6, BLUE565);
 }
 
 int jpegDraw(JPEGDRAW *p) {
-  gfx->draw16bitBeRGBBitmap(p->x, p->y, p->pPixels, p->iWidth, p->iHeight);
+  if (!fb) {
+    gfx->draw16bitRGBBitmap(p->x, p->y, p->pPixels, p->iWidth, p->iHeight);
+    return 1;
+  }
+  for (int row = 0; row < p->iHeight; row++) {
+    int y = p->y + row;
+    if (y >= fbH) break;
+    int w = p->iWidth;
+    if (p->x + w > fbW) w = fbW - p->x;
+    if (w <= 0) continue;
+    memcpy(fb + y * fbW + p->x, p->pPixels + row * p->iWidth, w * 2);
+  }
   return 1;
+}
+
+void present() {
+  if (fb) gfx->draw16bitRGBBitmap(0, 0, fb, fbW, fbH);
+}
+
+String helloLine() {
+  return String("PHONEMIRROR ") + FW_VERSION + " " + SCREEN_W + " " + SCREEN_H + " " +
+         (WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : String("0")) + " " + boardId;
 }
 
 // ---------- Improv serial (WiFi setup from the web flasher) ----------
@@ -269,14 +296,21 @@ void improvFeed(uint8_t c) {
 bool usbActive = false;
 uint32_t lastUsbFrame = 0;
 
-void drawJpeg(uint32_t len) {
+bool rainbowActive = false;
+
+// Decodes a frame into the off-screen buffer; shows it right away unless hold is set.
+void drawJpeg(uint32_t len, bool show) {
   framesShown = true;
+  rainbowActive = false;
   if (jpeg.openRAM(jpgBuf, len, jpegDraw)) {
     bool land = jpeg.getWidth() > jpeg.getHeight();
     setRot(land ? (flipLand ? 3 : 1) : 0);
-    jpeg.setPixelType(RGB565_BIG_ENDIAN);
+    fbW = land ? SCREEN_H : SCREEN_W;
+    fbH = land ? SCREEN_W : SCREEN_H;
+    jpeg.setPixelType(RGB565_LITTLE_ENDIAN);
     jpeg.decode(0, 0, 0);
     jpeg.close();
+    if (show) present();
   }
 }
 
@@ -285,12 +319,7 @@ void handleUsbPacket() {
   if (Serial.readBytes(h, 4) != 4) return;
   if (h[0] != 'B') return;
   if (h[1] == 'H' && h[2] == 'E' && h[3] == 'L') {
-    Serial.print("PHONEMIRROR " FW_VERSION " ");
-    Serial.print(SCREEN_W);
-    Serial.print(" ");
-    Serial.print(SCREEN_H);
-    Serial.print(" ");
-    Serial.print(WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : String("0"));
+    Serial.print(helloLine());
     Serial.print("\n");
     Serial.flush();
     return;
@@ -306,7 +335,7 @@ void handleUsbPacket() {
       usbActive = true;
       led(0, 0, 40);
     }
-    drawJpeg(len);
+    drawJpeg(len, true);
     Serial.write((uint8_t)'K');
     Serial.flush();
     lastUsbFrame = millis();
@@ -334,12 +363,12 @@ void serialPoll() {
 void sendBeacon() {
   String msg = String("PHONEMIRROR ") + FW_VERSION + " " + SCREEN_W + " " + SCREEN_H + " ";
   IPAddress ap = WiFi.softAPIP();
-  String apMsg = msg + ap.toString();
+  String apMsg = msg + ap.toString() + " " + boardId;
   udp.beginPacket(IPAddress(ap[0], ap[1], ap[2], 255), BEACON_PORT);
   udp.print(apMsg);
   udp.endPacket();
   if (WiFi.status() == WL_CONNECTED) {
-    String staMsg = msg + WiFi.localIP().toString();
+    String staMsg = msg + WiFi.localIP().toString() + " " + boardId;
     udp.beginPacket(WiFi.broadcastIP(), BEACON_PORT);
     udp.print(staMsg);
     udp.endPacket();
@@ -388,14 +417,142 @@ void serviceClient() {
   if (client.available() >= 4) {
     uint8_t h[4];
     if (!readExact(h, 4, 3000)) { endStream(); return; }
+    if (h[0] == 'B' && h[1] == 'H' && h[2] == 'E' && h[3] == 'L') {
+      client.print(helloLine());
+      client.print("\n");
+      lastFrameMs = millis();
+      return;
+    }
     uint32_t len = h[0] | (h[1] << 8) | (h[2] << 16) | ((uint32_t)h[3] << 24);
+    if (len == 0xFFFFFFFF) {  // wall flip: show the held frame now
+      present();
+      client.write((uint8_t)'K');
+      lastFrameMs = millis();
+      return;
+    }
+    bool hold = (len & 0x80000000) != 0;
+    len &= 0x7FFFFFFF;
     if (len == 0 || len > MAX_JPEG) { endStream(); return; }
     if (!readExact(jpgBuf, len, 3000)) { endStream(); return; }
-    drawJpeg(len);
+    drawJpeg(len, !hold);
     client.write((uint8_t)'K');
     lastFrameMs = millis();
   } else if (millis() - lastFrameMs > 8000) {
     endStream();
+  }
+}
+
+// ---------- broadcast frames and Rainbow Run (many boards on one network) ----------
+uint16_t udpFid = 0xFFFF;
+uint64_t udpGot = 0;
+uint8_t udpCnt = 0;
+uint32_t udpLen = 0;
+uint8_t pkt[CHUNK + 16];
+
+// this board's spot on the wall
+int cellCol = 0, cellRow = 0, wallCols = 1, wallRows = 1, bezel = 0;
+bool wallWide = false, cellFlip = false;
+int32_t tickOffset = 0;
+uint32_t lastTick = 0, lastRainbowDraw = 0;
+
+static inline void fbRect(int x, int y, int w, int h, uint16_t c) {
+  if (x < 0) { w += x; x = 0; }
+  if (y < 0) { h += y; y = 0; }
+  if (x + w > fbW) w = fbW - x;
+  if (y + h > fbH) h = fbH - y;
+  if (w <= 0 || h <= 0) return;
+  for (int j = 0; j < h; j++) {
+    uint16_t *row = fb + (y + j) * fbW + x;
+    for (int i = 0; i < w; i++) row[i] = c;
+  }
+}
+
+// Draws this board's slice of one shared animation, placed by the shared clock.
+void drawRainbow() {
+  if (!fb) return;
+  int tw = wallWide ? SCREEN_H : SCREEN_W;
+  int th = wallWide ? SCREEN_W : SCREEN_H;
+  setRot(wallWide ? (flipLand ? 3 : 1) : 0);
+  fbW = tw; fbH = th;
+  int worldW = wallCols * tw + (wallCols - 1) * bezel;
+  int worldH = wallRows * th + (wallRows - 1) * bezel;
+  int ox = cellCol * (tw + bezel);
+  int oy = cellRow * (th + bezel);
+  uint32_t t = millis() + tickOffset;
+  int unit = th / 10; if (unit < 8) unit = 8;
+  int trail = worldW / 2 + unit * 8;
+  int span = worldW + trail + unit * 6;
+  int headX = (int)((t / 6) % span) - unit * 4;
+  int baseY = worldH / 2;
+  const uint16_t bands[6] = { 0xF800, 0xFC00, 0xFFE0, 0x07E0, 0x1C9F, 0x801F };
+  fbRect(0, 0, fbW, fbH, 0xE73F);  // pale sky
+  for (int sx = 0; sx < 40; sx++) {  // twinkles fixed in world space
+    int wx = (sx * 977 + 131) % (worldW + 1), wy = (sx * 571 + 37) % (worldH + 1);
+    if (((t / 300) + sx) % 3 == 0) fbRect(wx - ox, wy - oy, 3, 3, 0xFFFF);
+  }
+  int bandH = unit / 2 + 1;
+  for (int x = headX - trail; x < headX; x += 4) {
+    int wave = ((x / (unit * 2)) & 1) ? bandH / 2 : 0;
+    for (int b = 0; b < 6; b++) {
+      int y = baseY - 3 * bandH + b * bandH + wave;
+      fbRect(x - ox, y - oy, 4, bandH, bands[b]);
+    }
+  }
+  // the runner: a blue block with a black outline and eyes
+  int bx = headX - ox, by = baseY - unit * 2 - oy;
+  fbRect(bx - 2, by - 2, unit * 3 + 4, unit * 3 + 4, 0x0000);
+  fbRect(bx, by, unit * 3, unit * 3, 0x1C9F);
+  fbRect(bx + unit * 2, by + unit / 2, unit / 2, unit / 2, 0xFFFF);
+  fbRect(bx + unit * 2, by + unit * 3 / 2, unit / 2, unit / 2, 0xFFFF);
+  int leg = ((t / 120) & 1) ? unit / 2 : 0;
+  fbRect(bx + leg, by + unit * 3, unit / 2, unit / 2, 0x0000);
+  fbRect(bx + unit * 2 - leg, by + unit * 3, unit / 2, unit / 2, 0x0000);
+  if (cellFlip) {  // board mounted upside down: turn the slice around
+    int n = fbW * fbH;
+    for (int i = 0; i < n / 2; i++) { uint16_t a = fb[i]; fb[i] = fb[n - 1 - i]; fb[n - 1 - i] = a; }
+  }
+  present();
+}
+
+void udpPoll() {
+  int n;
+  while ((n = udp.parsePacket()) > 0) {
+    if (n > (int)sizeof(pkt)) { udp.flush(); continue; }
+    udp.read(pkt, n);
+    if (n >= 8 && pkt[0] == 'B' && pkt[1] == 'M' && pkt[2] == 'F') {
+      uint16_t fid = pkt[3] | (pkt[4] << 8);
+      uint8_t idx = pkt[5], cnt = pkt[6];
+      int dl = n - 8;
+      if (cnt == 0 || cnt > 46 || idx >= cnt) continue;
+      if (fid != udpFid) { udpFid = fid; udpGot = 0; udpCnt = cnt; udpLen = 0; }
+      memcpy(jpgBuf + idx * CHUNK, pkt + 8, dl);
+      udpGot |= (1ULL << idx);
+      if (idx == cnt - 1) udpLen = idx * CHUNK + dl;
+      if (udpLen && udpGot == ((cnt == 64) ? ~0ULL : ((1ULL << cnt) - 1))) {
+        if (!streaming && !usbActive) {
+          drawJpeg(udpLen, true);
+          lastFrameMs = millis();
+        }
+        udpFid = 0xFFFF;
+      }
+    } else if (n >= 12 && pkt[0] == 'B' && pkt[1] == 'C' && pkt[2] == 'F') {
+      // config for one board: id(4) col row cols rows wide flip bezel
+      char idc[5] = { (char)pkt[3], (char)pkt[4], (char)pkt[5], (char)pkt[6], 0 };
+      String id(idc);
+      if (id == boardId) {
+        cellCol = pkt[7]; cellRow = pkt[8]; wallCols = max(1, (int)pkt[9]); wallRows = max(1, (int)pkt[10]);
+        wallWide = pkt[11] & 1; cellFlip = (pkt[11] >> 1) & 1; bezel = n > 12 ? pkt[12] : 0;
+      }
+    } else if (n >= 7 && pkt[0] == 'B' && pkt[1] == 'T' && pkt[2] == 'K') {
+      uint32_t t = pkt[3] | (pkt[4] << 8) | (pkt[5] << 16) | ((uint32_t)pkt[6] << 24);
+      tickOffset = (int32_t)(t - millis());
+      lastTick = millis();
+      if (!rainbowActive && !streaming && !usbActive) { rainbowActive = true; led(0, 0, 40); }
+    }
+  }
+  if (rainbowActive) {
+    if (millis() - lastTick > 3000) { rainbowActive = false; led(0, 0, 0); }
+    else if (millis() - lastRainbowDraw > 33) { lastRainbowDraw = millis(); drawRainbow(); framesShown = true; }
   }
 }
 
@@ -412,6 +569,7 @@ void setup() {
   led(0, 0, 20);
 
   jpgBuf = (uint8_t *)malloc(MAX_JPEG);
+  fb = (uint16_t *)malloc(SCREEN_W * SCREEN_H * 2);
 
   prefs.begin("phonemirror", false);
   staSsid = prefs.getString("ssid", "");
@@ -422,6 +580,7 @@ void setup() {
   char suffix[8];
   snprintf(suffix, sizeof(suffix), "%04X", (uint16_t)((mac >> 32) & 0xFFFF));
   apName = String("BLUE-MIRROR-") + suffix;
+  boardId = String(suffix);
 
   WiFi.mode(WIFI_AP_STA);
   WiFi.setSleep(false);
@@ -429,7 +588,7 @@ void setup() {
   if (staSsid.length()) WiFi.begin(staSsid.c_str(), staPass.c_str());
 
   server.begin();
-  udp.begin(BEACON_PORT + 1);
+  udp.begin(WALL_PORT);
   led(0, 0, 0);
   drawIdle(true);
 }
@@ -437,6 +596,7 @@ void setup() {
 void loop() {
   serialPoll();
   serviceClient();
+  udpPoll();
   uint32_t now = millis();
   if (now - lastBeacon > 1000) {
     lastBeacon = now;
@@ -457,9 +617,9 @@ void loop() {
     }
     bootDownMs = 0;
   }
-  if (!streaming && !usbActive && !framesShown && now - lastIdleDraw > 1000) {
+  if (!streaming && !usbActive && !rainbowActive && !framesShown && now - lastIdleDraw > 1000) {
     lastIdleDraw = now;
     drawIdle(false);
   }
-  if (!streaming && !usbActive) delay(2);
+  if (!streaming && !usbActive && !rainbowActive) delay(2);
 }

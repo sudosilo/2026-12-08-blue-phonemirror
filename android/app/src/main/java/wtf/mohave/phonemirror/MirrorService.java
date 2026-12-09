@@ -38,6 +38,7 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
 
 public class MirrorService extends Service {
 
@@ -471,8 +472,201 @@ public class MirrorService extends Service {
         }
     }
 
+    // ---------- wall: one big picture cut across many boards ----------
+
+    void runWall() {
+        String startMode = Boards.mode(this);
+        ArrayList<Boards.Board> boards = Boards.wallBoards(this);
+        if (boards.isEmpty()) {
+            status = "Looking for boards on this WiFi...";
+            Boards.find(this);
+            boards = Boards.wallBoards(this);
+        }
+        if (boards.isEmpty()) {
+            status = "No boards found on this WiFi. Open the menu, tap FIND BOARDS. Retrying...";
+            sleepQuiet(2000);
+            return;
+        }
+        int n = boards.size();
+        Socket[] socks = new Socket[n];
+        int live = 0;
+        for (int i = 0; i < n; i++) {
+            try {
+                Socket sk = new Socket();
+                sk.connect(new InetSocketAddress(boards.get(i).ip, FRAME_PORT), 1500);
+                sk.setTcpNoDelay(true);
+                sk.setSoTimeout(4000);
+                socks[i] = sk;
+                live++;
+            } catch (Exception ignored) {
+                socks[i] = null;
+            }
+        }
+        if (live == 0) {
+            status = "Boards did not answer. Searching again...";
+            Boards.find(this);
+            sleepQuiet(1000);
+            return;
+        }
+        int cols = Math.min(Boards.cols(this), n);
+        int rows = (n + cols - 1) / cols;
+        boolean wide = Boards.wide(this);
+        int gap = Boards.gap(this);
+        int tw = wide ? Math.max(targetW, targetH) : Math.min(targetW, targetH);
+        int th = wide ? Math.min(targetW, targetH) : Math.max(targetW, targetH);
+        int worldW = cols * tw + (cols - 1) * gap;
+        int worldH = rows * th + (rows - 1) * gap;
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(Math.min(32, n));
+        status = "Wall running on " + live + " of " + n + " boards.";
+        deviceLine = "Wall " + cols + " across, " + rows + " down";
+        sentStamp = 0;
+        frames = 0;
+        fpsStart = System.currentTimeMillis();
+        try {
+            while (!stopFlag && startMode.equals(Boards.mode(this))) {
+                Bitmap frame = nextFrame();
+                if (frame == null) continue;
+                Bitmap world = Bitmap.createBitmap(worldW, worldH, Bitmap.Config.ARGB_8888);
+                Canvas c = new Canvas(world);
+                c.drawColor(fillMode ? Color.BLACK : 0xFF1565FF);
+                float sx = worldW / (float) frame.getWidth();
+                float sy = worldH / (float) frame.getHeight();
+                float sc = fillMode ? Math.max(sx, sy) : Math.min(sx, sy);
+                float dw = frame.getWidth() * sc, dh = frame.getHeight() * sc;
+                float left = (worldW - dw) / 2f, top = (worldH - dh) / 2f;
+                c.drawBitmap(frame, null, new android.graphics.RectF(left, top, left + dw, top + dh), new Paint(Paint.FILTER_BITMAP_FLAG));
+                frame.recycle();
+
+                ArrayList<java.util.concurrent.Future<Boolean>> sends = new ArrayList<>();
+                for (int i = 0; i < n; i++) {
+                    if (socks[i] == null) continue;
+                    final int idx = i;
+                    final int x = (i % cols) * (tw + gap);
+                    final int y = (i / cols) * (th + gap);
+                    final boolean flip = Boards.flipped(this, boards.get(i).id);
+                    sends.add(pool.submit(() -> {
+                        Bitmap tile = Bitmap.createBitmap(world, x, y, tw, th);
+                        if (flip) {
+                            android.graphics.Matrix m = new android.graphics.Matrix();
+                            m.postRotate(180);
+                            Bitmap r = Bitmap.createBitmap(tile, 0, 0, tw, th, m, true);
+                            tile.recycle();
+                            tile = r;
+                        }
+                        ByteArrayOutputStream bos = new ByteArrayOutputStream(24 * 1024);
+                        tile.compress(Bitmap.CompressFormat.JPEG, quality, bos);
+                        tile.recycle();
+                        byte[] jpg = bos.toByteArray();
+                        int len = jpg.length | 0x80000000;
+                        OutputStream os = socks[idx].getOutputStream();
+                        os.write(new byte[]{(byte) len, (byte) (len >> 8), (byte) (len >> 16), (byte) (len >> 24)});
+                        os.write(jpg);
+                        os.flush();
+                        return socks[idx].getInputStream().read() == 'K';
+                    }));
+                }
+                for (java.util.concurrent.Future<Boolean> f : sends) {
+                    if (!f.get()) throw new Exception("board dropped");
+                }
+                world.recycle();
+                byte[] show = new byte[]{(byte) 0xFF, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF};
+                for (Socket sk : socks) {
+                    if (sk == null) continue;
+                    sk.getOutputStream().write(show);
+                    sk.getOutputStream().flush();
+                }
+                for (Socket sk : socks) {
+                    if (sk == null) continue;
+                    if (sk.getInputStream().read() != 'K') throw new Exception("board dropped");
+                }
+                countFrame("on the wall");
+            }
+        } catch (Exception e) {
+            if (!stopFlag) status = "A wall board dropped. Reconnecting...";
+        } finally {
+            pool.shutdownNow();
+            for (Socket sk : socks) {
+                try {
+                    if (sk != null) sk.close();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        if (!stopFlag) sleepQuiet(800);
+    }
+
+    // ---------- same picture on every board, sent once over the air ----------
+
+    void runAll() {
+        String startMode = Boards.mode(this);
+        ArrayList<Boards.Board> boards = Boards.wallBoards(this);
+        status = "Sending to every board on this WiFi.";
+        deviceLine = boards.isEmpty() ? "Broadcasting" : boards.size() + " known boards plus broadcast";
+        sentStamp = 0;
+        frames = 0;
+        fpsStart = System.currentTimeMillis();
+        int fid = 0;
+        try (java.net.DatagramSocket sock = new java.net.DatagramSocket()) {
+            sock.setBroadcast(true);
+            java.net.InetAddress bcast = java.net.InetAddress.getByName(Boards.broadcastAddress(this));
+            ArrayList<java.net.InetAddress> direct = new ArrayList<>();
+            if (boards.size() <= 8) for (Boards.Board b : boards) direct.add(java.net.InetAddress.getByName(b.ip));
+            long last = 0;
+            while (!stopFlag && startMode.equals(Boards.mode(this))) {
+                Bitmap frame = nextFrame();
+                if (frame == null) continue;
+                byte[] jpg = encode(frame);
+                frame.recycle();
+                int q = quality;
+                while (jpg.length > 46 * 1400 && q > 20) {
+                    q -= 15;
+                    int keep = quality;
+                    quality = q;
+                    Bitmap again = null;
+                    synchronized (frameLock) {
+                        if (latest != null && !latest.isRecycled()) again = latest.copy(Bitmap.Config.ARGB_8888, false);
+                    }
+                    if (again == null) break;
+                    jpg = encode(again);
+                    again.recycle();
+                    quality = keep;
+                }
+                if (jpg.length > 46 * 1400) continue;
+                int cnt = (jpg.length + 1399) / 1400;
+                fid = (fid + 1) & 0xFFFF;
+                for (int i = 0; i < cnt; i++) {
+                    int off = i * 1400;
+                    int dl = Math.min(1400, jpg.length - off);
+                    byte[] pk = new byte[8 + dl];
+                    pk[0] = 'B'; pk[1] = 'M'; pk[2] = 'F';
+                    pk[3] = (byte) fid; pk[4] = (byte) (fid >> 8);
+                    pk[5] = (byte) i; pk[6] = (byte) cnt; pk[7] = 0;
+                    System.arraycopy(jpg, off, pk, 8, dl);
+                    sock.send(new java.net.DatagramPacket(pk, pk.length, bcast, Boards.WALL_PORT));
+                    for (java.net.InetAddress a : direct) sock.send(new java.net.DatagramPacket(pk, pk.length, a, Boards.WALL_PORT));
+                }
+                countFrame("to every board");
+                long wait = 70 - (System.currentTimeMillis() - last);
+                if (wait > 0) sleepQuiet(wait);
+                last = System.currentTimeMillis();
+            }
+        } catch (Exception e) {
+            if (!stopFlag) status = "Broadcast stopped. Restarting...";
+            sleepQuiet(800);
+        }
+    }
+
     void sendLoop() {
         while (!stopFlag) {
+            String mode = Boards.mode(this);
+            if (Boards.MODE_WALL.equals(mode)) {
+                runWall();
+                continue;
+            }
+            if (Boards.MODE_ALL.equals(mode)) {
+                runAll();
+                continue;
+            }
             if (UsbLink.findBoard(this) != null) {
                 runUsb();
                 if (!stopFlag) sleepQuiet(1000);

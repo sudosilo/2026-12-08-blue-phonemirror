@@ -69,7 +69,8 @@
   <div class="card">
     <h2>Tiny screen firmware</h2>
     <p>For the ESP32-C6 board with the 1.47 inch screen. Plug the board into this phone or computer with a USB-C data cable, press the button, and pick the board from the list. On a phone, tap OK when Android asks to let Chrome use the USB device.</p>
-    <p>After flashing, the page offers to connect the board to WiFi. Skip it. Mirroring runs over the USB cable, and WiFi is only for running the board without a cable.</p>
+    <p class="note">Many Android phones keep the board's USB port for themselves, so the board never shows in the list on a phone. Open this same page in Chrome or Edge on a Windows or Linux computer and flashing works there.</p>
+      <p>After flashing, the page offers to connect the board to WiFi. Skip it. Mirroring runs over the USB cable, and WiFi is only for running the board without a cable.</p>
     <esp-web-install-button manifest="2026-12-08-blue-phonemirror-v1-manifest.json">
       <button slot="activate" class="flash">FLASH MY BOARD</button>
       <span slot="unsupported">This browser cannot flash boards. Open this page in Chrome.</span>

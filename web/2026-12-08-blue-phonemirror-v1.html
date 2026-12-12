@@ -48,13 +48,17 @@
       <label>Spot down<input id="cRow" type="number" min="1" max="40" value="1"></label>
     </div>
     <div class="row">
-      <label>When no phone is sending<select id="cMode"><option value="book">Photo book</option><option value="wall">Wall picture scrolling</option><option value="off">Nothing, phone mirror only</option></select></label>
+      <label>When no phone is sending<select id="cMode"><option value="book">Photo book</option><option value="wall">Wall picture scrolling</option><option value="doors">Doors demo</option><option value="houses">Little houses demo</option><option value="off">Nothing, phone mirror only</option></select></label>
       <label>Screen frame<select id="cFrame"><option value="tall">Tall</option><option value="square">Square</option></select></label>
     </div>
     <div class="row">
       <label>Seconds per photo<input id="cSecs" type="number" min="2" max="3600" value="8"></label>
       <label>Wall speed, pixels per second<input id="cSpeed" type="number" min="5" max="600" value="60"></label>
     </div>
+    <div class="row">
+      <label>Boards in the demo scene<input id="cCount" type="number" min="1" max="40" value="6"></label>
+    </div>
+    <p class="note">The two demos are drawn by the board, so no SD card is needed. Set Spot across to the board's number in the row, 1 to 6, and Boards in the demo scene to 6 on every board. Board 1 leads and the others follow its clock over WiFi with no setup, or over the wire when one is fitted. A board that hears nothing runs the scene on its own.</p>
     <button class="check" id="readBtn">READ BOARD</button>
     <button class="check" id="saveBtn">SAVE TO BOARD</button>
     <div id="cfgOut"></div>
@@ -81,7 +85,7 @@
   </div>
 </main>
 <script type="module">
-  const LATEST = "7";
+  const LATEST = "8";
   const out = document.getElementById("idOut");
   const btn = document.getElementById("checkBtn");
   const cfgOut = document.getElementById("cfgOut");
@@ -143,10 +147,12 @@
     if (!c) return;
     $("cCol").value = c.col; $("cRow").value = c.row; $("cMode").value = c.mode;
     $("cFrame").value = c.frame; $("cSecs").value = c.secs; $("cSpeed").value = c.speed;
+    if (c.count) $("cCount").value = c.count;
     let sd = c.sd === "yes"
       ? "SD card: " + esc(c.tall) + " tall photos, " + esc(c.square) + " square photos, " + esc(c.wall) + " wall pictures made for " + esc(c.grid) + " boards with a " + esc(c.gap) + " pixel gap."
       : "SD card: no Phone Mirror pictures found. A missing or blank card is left alone.";
-    if (c.col === "1" && c.row === "1") sd += " This board leads the sync wire.";
+    if (c.mode === "doors" || c.mode === "houses") sd = (c.mode === "doors" ? "Doors" : "Little houses") + " demo, board " + esc(c.col) + " of " + esc(c.count || "6") + ".";
+    if (c.col === "1" && c.row === "1") sd += " This board leads.";
     cfgOut.innerHTML = "<b>Board " + esc(c.id) + "</b> spot " + esc(c.col) + " across, " + esc(c.row) + " down.<br>" + sd;
   }
 
@@ -200,7 +206,7 @@
   $("saveBtn").addEventListener("click", () => {
     const n = (id, lo, hi) => Math.min(hi, Math.max(lo, parseInt($(id).value, 10) || lo));
     const line = "col=" + n("cCol", 1, 40) + " row=" + n("cRow", 1, 40) + " mode=" + $("cMode").value +
-      " frame=" + $("cFrame").value + " secs=" + n("cSecs", 2, 3600) + " speed=" + n("cSpeed", 5, 600) + "\n";
+      " frame=" + $("cFrame").value + " secs=" + n("cSecs", 2, 3600) + " speed=" + n("cSpeed", 5, 600) + " count=" + n("cCount", 1, 40) + "\n";
     cfgTalk(["BCFG" + line], "Saving to the board...");
   });
 </script>

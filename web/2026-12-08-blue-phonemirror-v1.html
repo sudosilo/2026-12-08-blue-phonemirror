@@ -22,11 +22,20 @@
   .card p { margin: 0 0 10px 0; line-height: 1.45; }
   .flash, .get { display: inline-block; background: #1565ff; color: #fff; border: 3px solid #000; border-radius: 8px; padding: 14px 22px; font-size: 18px; font-weight: 700; cursor: pointer; text-decoration: none; }
   .note { font-size: 14px; color: #333; }
+  .check { display: inline-block; background: #fff; color: #1565ff; border: 3px solid #000; border-radius: 8px; padding: 12px 20px; font-size: 17px; font-weight: 700; cursor: pointer; }
+  #idOut { margin-top: 12px; padding: 12px; border: 2px dashed #1565ff; border-radius: 8px; background: #fff; font-size: 16px; line-height: 1.45; display: none; }
+  #idOut b { color: #1565ff; }
 </style>
 </head>
 <body>
 <header><h1>PHONE MIRROR</h1></header>
 <main>
+  <div class="card">
+    <h2>What is on this board</h2>
+    <p>Plug a board in and press CHECK BOARD to see its board ID and the firmware already on it. The same ID shows at the bottom of the board screen once Phone Mirror is installed.</p>
+    <button class="check" id="checkBtn">CHECK BOARD</button>
+    <div id="idOut"></div>
+  </div>
   <div class="card">
     <h2>Tiny screen firmware</h2>
     <p>For the ESP32-C6 board with the 1.47 inch screen. Plug the board into this phone or computer with a USB-C data cable, press the button, and pick the board from the list. On a phone, tap OK when Android asks to let Chrome use the USB device.</p>
@@ -47,5 +56,72 @@
     <p>If the board does not show up in the list or the flash stops partway, unplug the board, hold its BOOT button, plug it back in, release BOOT, then press FLASH MY BOARD again. When flashing finishes, press RESET on the board.</p>
   </div>
 </main>
+<script type="module">
+  const out = document.getElementById("idOut");
+  const btn = document.getElementById("checkBtn");
+  const show = (html) => { out.style.display = "block"; out.innerHTML = html; };
+  const esc = (t) => String(t).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  // Reads what the board says for a few seconds while asking who it is.
+  // New firmware answers BIDQ with a BOARDID line, older Phone Mirror answers BHEL.
+  async function identify(port) {
+    await port.open({ baudRate: 115200 });
+    const enc = new TextEncoder();
+    const dec = new TextDecoder();
+    const reader = port.readable.getReader();
+    let text = "";
+    let done = false;
+    const pump = (async () => {
+      try {
+        while (!done) {
+          const { value, done: end } = await reader.read();
+          if (end) break;
+          if (value) text += dec.decode(value, { stream: true });
+        }
+      } catch (e) {}
+    })();
+    const writer = port.writable.getWriter();
+    const end = Date.now() + 5000;
+    let found = null;
+    while (Date.now() < end && !found) {
+      try { await writer.write(enc.encode("BIDQ")); await sleep(150); await writer.write(enc.encode("BHEL")); } catch (e) {}
+      await sleep(650);
+      const id = text.match(/BOARDID (\S+) (\S+) (\S+) (\S+)/);
+      if (id) { found = { id: id[1], fw: id[2], ver: id[3], board: id[4] }; break; }
+      const hi = text.match(/PHONEMIRROR (\S+) \S+ \S+ \S+ (\S+)/);
+      if (hi) found = { id: hi[2], fw: "2026-12-08-blue-phonemirror", ver: hi[1], board: "ESP32-C6", old: true };
+    }
+    done = true;
+    try { await reader.cancel(); } catch (e) {}
+    try { reader.releaseLock(); } catch (e) {}
+    try { writer.releaseLock(); } catch (e) {}
+    await pump;
+    try { await port.close(); } catch (e) {}
+    return found;
+  }
+
+  btn.addEventListener("click", async () => {
+    if (!("serial" in navigator)) { show("This browser cannot talk to boards. Open this page in Chrome."); return; }
+    let port;
+    try { port = await navigator.serial.requestPort(); } catch (e) { return; }
+    btn.disabled = true;
+    show("Checking the board...");
+    try {
+      const f = await identify(port);
+      if (!f) {
+        show("<b>No Phone Mirror firmware found.</b><br>This board is blank or runs other software. Press FLASH MY BOARD below to install Phone Mirror.");
+      } else {
+        const latest = "6";
+        const note = f.ver === latest ? "This is the newest version. Flashing again is optional." :
+          "A newer version is ready. Press FLASH MY BOARD below to update." + (f.old ? " This older version does not show its version on screen." : "");
+        show("<b>Board ID " + esc(f.id) + "</b><br>Installed: " + esc(f.fw) + " version " + esc(f.ver) + "<br>Board: " + esc(f.board) + "<br>" + note);
+      }
+    } catch (e) {
+      show("Could not read the board. Unplug it, plug it back in, and press CHECK BOARD again. If FLASH MY BOARD is open, close it first.");
+    }
+    btn.disabled = false;
+  });
+</script>
 </body>
 </html>

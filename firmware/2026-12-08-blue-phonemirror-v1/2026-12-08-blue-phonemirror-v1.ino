@@ -11,7 +11,8 @@
 #include <JPEGDEC.h>
 
 #define FW_NAME "2026-12-08-blue-phonemirror"
-#define FW_VERSION "5"
+#define FW_VERSION "6"
+#define BOARD_NAME "ESP32-C6-LCD-1.47"
 
 #define PIN_MOSI 6
 #define PIN_SCLK 7
@@ -21,6 +22,13 @@
 #define PIN_BL 22
 #define PIN_LED 8
 #define PIN_BOOT 9
+
+// The microSD slot shares the display SPI bus (MOSI 6, SCLK 7, MISO 5).
+// Its chip select is held high at boot so a missing, blank or unformatted
+// card stays off the bus and cannot scramble the screen. The card is never
+// read, written or formatted by this firmware.
+#define PIN_SD_CS 4
+#define PIN_SD_MISO 5
 
 #define SCREEN_W 172
 #define SCREEN_H 320
@@ -123,6 +131,7 @@ void drawIdle(bool force) {
   centerText("by USB, open app", y + 28, 1, BLACK565);
   centerText("and tap START", y + 42, 1, BLUE565);
 
+  centerText(String(FW_NAME).substring(11) + " v" FW_VERSION, SCREEN_H - 54, 1, GREY565);
   centerText("ID " + boardId, SCREEN_H - 36, 3, BLUE565);
   gfx->fillRect(0, SCREEN_H - 6, SCREEN_W, 6, BLUE565);
 }
@@ -145,6 +154,12 @@ int jpegDraw(JPEGDRAW *p) {
 
 void present() {
   if (fb) gfx->draw16bitRGBBitmap(0, 0, fb, fbW, fbH);
+}
+
+// One line that says which board this is and what is on it.
+// Sent at boot and whenever the web flasher asks with BIDQ.
+String idLine() {
+  return String("BOARDID ") + boardId + " " + FW_NAME + " " + FW_VERSION + " " + BOARD_NAME;
 }
 
 String helloLine() {
@@ -246,7 +261,7 @@ void improvHandle(const uint8_t *data, uint8_t len) {
       improvState(ST_READY);
     }
   } else if (cmd == 0x03) {
-    String info[4] = { FW_NAME, FW_VERSION, "ESP32-C6", "Phone Mirror" };
+    String info[4] = { FW_NAME, FW_VERSION, "ESP32-C6", String("Phone Mirror ") + boardId };
     improvResult(0x03, info, 4);
   } else if (cmd == 0x04) {
     int n = WiFi.scanNetworks();
@@ -320,6 +335,12 @@ void handleUsbPacket() {
   if (h[0] != 'B') return;
   if (h[1] == 'H' && h[2] == 'E' && h[3] == 'L') {
     Serial.print(helloLine());
+    Serial.print("\n");
+    Serial.flush();
+    return;
+  }
+  if (h[1] == 'I' && h[2] == 'D' && h[3] == 'Q') {
+    Serial.print(idLine());
     Serial.print("\n");
     Serial.flush();
     return;
@@ -556,12 +577,29 @@ void udpPoll() {
   }
 }
 
+// ---------- microSD ----------
+// Keeps the card deselected so it never answers display traffic.
+void sdRelease() {
+  pinMode(PIN_SD_CS, OUTPUT);
+  digitalWrite(PIN_SD_CS, HIGH);
+  pinMode(PIN_SD_MISO, INPUT_PULLUP);
+}
+
+// Hook for a future photo book mode that shows preloaded images from the card.
+// Not built yet: it returns false so nothing touches the card. When it is built,
+// mount the card with SD.begin(PIN_SD_CS) on the shared bus, look for a folder of
+// 172x320 JPEGs, and fall back to the idle screen if the card is missing or blank.
+bool photoBookAvailable() {
+  return false;
+}
+
 // ---------- setup / loop ----------
 void setup() {
   Serial.setRxBufferSize(16384);
   Serial.setTimeout(1500);
   Serial.begin(115200);
   pinMode(PIN_BOOT, INPUT_PULLUP);
+  sdRelease();
   pinMode(PIN_BL, OUTPUT);
   digitalWrite(PIN_BL, HIGH);
   gfx->begin(40000000);
@@ -591,6 +629,8 @@ void setup() {
   udp.begin(WALL_PORT);
   led(0, 0, 0);
   drawIdle(true);
+  Serial.print(idLine());
+  Serial.print("\n");
 }
 
 void loop() {

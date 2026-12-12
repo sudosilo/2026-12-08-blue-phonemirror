@@ -58,6 +58,11 @@
       <label>Wall speed, pixels per second<input id="cSpeed" type="number" min="5" max="600" value="60"></label>
     </div>
     <div class="row">
+      <label>WiFi name<input id="wSsid" type="text" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+      <label>WiFi password<input id="wPass" type="password" autocomplete="off"></label>
+    </div>
+    <p class="note">Type the hotspot or WiFi the phone uses once. This page remembers it on this computer only, and SAVE TO BOARD writes it into each board along with its spot, so every board joins that network on its own and FIND BOARDS in the app sees them all.</p>
+    <div class="row">
       <label>Boards in the demo scene<input id="cCount" type="number" min="1" max="40" value="6"></label>
     </div>
     <p class="note">The two demos are drawn by the board, so no SD card is needed. Set Spot across to the board's number in the row, 1 to 6, and Boards in the demo scene to 6 on every board. Board 1 leads and the others follow its clock over WiFi with no setup, or over the wire when one is fitted. A board that hears nothing runs the scene on its own.</p>
@@ -70,7 +75,7 @@
     <h2>Tiny screen firmware</h2>
     <p>For the ESP32-C6 board with the 1.47 inch screen. Plug the board into this phone or computer with a USB-C data cable, press the button, and pick the board from the list. On a phone, tap OK when Android asks to let Chrome use the USB device.</p>
     <p class="note">Many Android phones keep the board's USB port for themselves, so the board never shows in the list on a phone. Open this same page in Chrome or Edge on a Windows or Linux computer and flashing works there.</p>
-      <p>After flashing, the page offers to connect the board to WiFi. Skip it. Mirroring runs over the USB cable, and WiFi is only for running the board without a cable.</p>
+      <p>After flashing, the page offers to connect the board to WiFi. Skip it, because SAVE TO BOARD in Board setup does that for you. Mirroring runs over the USB cable, and WiFi is only for running the board without a cable.</p>
     <esp-web-install-button manifest="2026-12-08-blue-phonemirror-v1-manifest.json">
       <button slot="activate" class="flash">FLASH MY BOARD</button>
       <span slot="unsupported">This browser cannot flash boards. Open this page in Chrome.</span>
@@ -88,7 +93,7 @@
   </div>
 </main>
 <script type="module">
-  const LATEST = "8";
+  const LATEST = "9";
   const out = document.getElementById("idOut");
   const btn = document.getElementById("checkBtn");
   const cfgOut = document.getElementById("cfgOut");
@@ -156,6 +161,7 @@
       : "SD card: no Phone Mirror pictures found. A missing or blank card is left alone.";
     if (c.mode === "doors" || c.mode === "houses") sd = (c.mode === "doors" ? "Doors" : "Little houses") + " demo, board " + esc(c.col) + " of " + esc(c.count || "6") + ".";
     if (c.col === "1" && c.row === "1") sd += " This board leads.";
+    if (c.wifi) sd += c.wifi === "joined" ? " WiFi joined." : c.wifi === "set" ? " WiFi saved, joins when the network is in range." : " No WiFi saved.";
     cfgOut.innerHTML = "<b>Board " + esc(c.id) + "</b> spot " + esc(c.col) + " across, " + esc(c.row) + " down.<br>" + sd;
   }
 
@@ -205,12 +211,17 @@
     }
   }
 
+  try { const w = JSON.parse(localStorage.getItem("pmWifi") || "{}"); if (w.ssid) { $("wSsid").value = w.ssid; $("wPass").value = w.pass || ""; } } catch (e) {}
   $("readBtn").addEventListener("click", () => cfgTalk(["BCFQ"], "Reading the board..."));
   $("saveBtn").addEventListener("click", () => {
     const n = (id, lo, hi) => Math.min(hi, Math.max(lo, parseInt($(id).value, 10) || lo));
     const line = "col=" + n("cCol", 1, 40) + " row=" + n("cRow", 1, 40) + " mode=" + $("cMode").value +
       " frame=" + $("cFrame").value + " secs=" + n("cSecs", 2, 3600) + " speed=" + n("cSpeed", 5, 600) + " count=" + n("cCount", 1, 40) + "\n";
-    cfgTalk(["BCFG" + line], "Saving to the board...");
+    const ssid = $("wSsid").value.trim(), pass = $("wPass").value;
+    localStorage.setItem("pmWifi", JSON.stringify({ ssid, pass }));
+    const sends = ["BCFG" + line];
+    if (ssid) sends.push("BWIF" + ssid + "\t" + pass + "\n");
+    cfgTalk(sends, "Saving to the board...");
   });
 </script>
 </body>

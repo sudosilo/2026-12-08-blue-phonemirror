@@ -416,6 +416,12 @@ public class MainActivity extends Activity {
     void buildMenu() {
         panel.removeAllViews();
         panel.addView(label("SCREENS", 24, BLUE, true));
+        Button wifiMenu = small("BOARD WIFI", false);
+        wifiMenu.setOnClickListener(v -> {
+            overlay.setVisibility(android.view.View.GONE);
+            startWifiSetup();
+        });
+        panel.addView(wifiMenu, full(52));
         String mode = Boards.mode(this);
         panel.addView(label("What the boards show", 14, Color.DKGRAY, false));
         String[][] modes = {{Boards.MODE_ONE, "ONE SCREEN"}, {Boards.MODE_WALL, "WALL (ONE BIG SCREEN)"}, {Boards.MODE_ALL, "SAME ON EVERY BOARD"}};

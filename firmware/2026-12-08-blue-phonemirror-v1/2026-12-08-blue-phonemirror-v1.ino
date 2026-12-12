@@ -18,7 +18,7 @@
 #include <esp_now.h>
 
 #define FW_NAME "2026-12-08-blue-phonemirror"
-#define FW_VERSION "8"
+#define FW_VERSION "9"
 #define BOARD_NAME "ESP32-C6-LCD-1.47"
 
 #define PIN_MOSI 6
@@ -393,6 +393,26 @@ void handleUsbPacket() {
     Serial.flush();
     return;
   }
+  if (h[1] == 'W' && h[2] == 'I' && h[3] == 'F') {
+    // "ssid<TAB>password" from the flasher; kept even when the network is out of reach right now
+    String line = Serial.readStringUntil('\n');
+    int tab = line.indexOf('\t');
+    if (tab > 0) {
+      staSsid = line.substring(0, tab);
+      staPass = line.substring(tab + 1);
+      staPass.trim();
+      prefs.putString("ssid", staSsid);
+      prefs.putString("pass", staPass);
+      WiFi.disconnect();
+      WiFi.begin(staSsid.c_str(), staPass.c_str());
+      framesShown = false;
+      drawIdle(true);
+    }
+    Serial.print(cfgLine());
+    Serial.print("\n");
+    Serial.flush();
+    return;
+  }
   if (h[1] == 'M' && h[2] == 'I' && h[3] == 'R') {
     uint8_t l[4];
     if (Serial.readBytes(l, 4) != 4) return;
@@ -735,7 +755,7 @@ String cfgLine() {
          " mode=" + m + " frame=" + (cfgSquare ? "square" : "tall") + " secs=" + cfgSecs +
          " speed=" + cfgSpeed + " sd=" + (sdReady ? "yes" : "no") + " tall=" + nTall +
          " square=" + nSquare + " wall=" + nWall + " grid=" + gridCols + "x" + gridRows +
-         " gap=" + gridGap + " count=" + cfgCount + " ver=" FW_VERSION;
+         " gap=" + gridGap + " count=" + cfgCount + " wifi=" + (WiFi.status() == WL_CONNECTED ? "joined" : staSsid.length() ? "set" : "none") + " ver=" FW_VERSION;
 }
 
 // "col=2 row=1 mode=wall frame=square secs=8 speed=60", any subset, positions count from 1.

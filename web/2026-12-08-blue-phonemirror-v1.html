@@ -25,6 +25,10 @@
   .check { display: inline-block; background: #fff; color: #1565ff; border: 3px solid #000; border-radius: 8px; padding: 12px 20px; font-size: 17px; font-weight: 700; cursor: pointer; }
   #idOut { margin-top: 12px; padding: 12px; border: 2px dashed #1565ff; border-radius: 8px; background: #fff; font-size: 16px; line-height: 1.45; display: none; }
   #idOut b { color: #1565ff; }
+  .row { display: flex; gap: 12px; flex-wrap: wrap; margin-bottom: 10px; }
+  .row label { flex: 1 1 140px; font-size: 15px; font-weight: 600; }
+  .row input, .row select { display: block; width: 100%; box-sizing: border-box; margin-top: 4px; padding: 10px; font-size: 17px; border: 2px solid #000; border-radius: 6px; background: #fff; color: #111; }
+  #cfgOut { margin-top: 12px; font-size: 15px; line-height: 1.45; }
 </style>
 </head>
 <body>
@@ -35,6 +39,26 @@
     <p>Plug a board in and press CHECK BOARD to see its board ID and the firmware already on it. The same ID shows at the bottom of the board screen once Phone Mirror is installed.</p>
     <button class="check" id="checkBtn">CHECK BOARD</button>
     <div id="idOut"></div>
+  </div>
+  <div class="card">
+    <h2>Board setup</h2>
+    <p>Set where this board sits in the wall, counting from the top left, and what it shows when no phone is sending. The top left board leads. Run a wire from its TX pin to the RX pin of the next board, from that board's TX to the next RX, and so on, with every ground joined. TX is GPIO16 and RX is GPIO17. A board with no wire runs on its own.</p>
+    <div class="row">
+      <label>Spot across<input id="cCol" type="number" min="1" max="40" value="1"></label>
+      <label>Spot down<input id="cRow" type="number" min="1" max="40" value="1"></label>
+    </div>
+    <div class="row">
+      <label>When no phone is sending<select id="cMode"><option value="book">Photo book</option><option value="wall">Wall picture scrolling</option><option value="off">Nothing, phone mirror only</option></select></label>
+      <label>Screen frame<select id="cFrame"><option value="tall">Tall</option><option value="square">Square</option></select></label>
+    </div>
+    <div class="row">
+      <label>Seconds per photo<input id="cSecs" type="number" min="2" max="3600" value="8"></label>
+      <label>Wall speed, pixels per second<input id="cSpeed" type="number" min="5" max="600" value="60"></label>
+    </div>
+    <button class="check" id="readBtn">READ BOARD</button>
+    <button class="check" id="saveBtn">SAVE TO BOARD</button>
+    <div id="cfgOut"></div>
+    <p class="note">Pictures for the SD cards come from the <a href="2026-12-08-blue-phonemirror-v1-sdpack.html">SD card packer</a>. Flashing erases these settings, so set them after flashing.</p>
   </div>
   <div class="card">
     <h2>Tiny screen firmware</h2>
@@ -57,24 +81,26 @@
   </div>
 </main>
 <script type="module">
+  const LATEST = "7";
   const out = document.getElementById("idOut");
   const btn = document.getElementById("checkBtn");
+  const cfgOut = document.getElementById("cfgOut");
   const show = (html) => { out.style.display = "block"; out.innerHTML = html; };
   const esc = (t) => String(t).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const $ = (id) => document.getElementById(id);
 
-  // Reads what the board says for a few seconds while asking who it is.
-  // New firmware answers BIDQ with a BOARDID line, older Phone Mirror answers BHEL.
-  async function identify(port) {
+  // Opens the board, keeps sending what send() returns, and stops once done(text) gives a result.
+  async function talk(port, sends, done, ms) {
     await port.open({ baudRate: 115200 });
     const enc = new TextEncoder();
     const dec = new TextDecoder();
     const reader = port.readable.getReader();
     let text = "";
-    let done = false;
+    let stop = false;
     const pump = (async () => {
       try {
-        while (!done) {
+        while (!stop) {
           const { value, done: end } = await reader.read();
           if (end) break;
           if (value) text += dec.decode(value, { stream: true });
@@ -82,17 +108,14 @@
       } catch (e) {}
     })();
     const writer = port.writable.getWriter();
-    const end = Date.now() + 5000;
+    const end = Date.now() + ms;
     let found = null;
     while (Date.now() < end && !found) {
-      try { await writer.write(enc.encode("BIDQ")); await sleep(150); await writer.write(enc.encode("BHEL")); } catch (e) {}
-      await sleep(650);
-      const id = text.match(/BOARDID (\S+) (\S+) (\S+) (\S+)/);
-      if (id) { found = { id: id[1], fw: id[2], ver: id[3], board: id[4] }; break; }
-      const hi = text.match(/PHONEMIRROR (\S+) \S+ \S+ \S+ (\S+)/);
-      if (hi) found = { id: hi[2], fw: "2026-12-08-blue-phonemirror", ver: hi[1], board: "ESP32-C6", old: true };
+      for (const m of sends) { try { await writer.write(enc.encode(m)); } catch (e) {} await sleep(150); }
+      await sleep(500);
+      found = done(text);
     }
-    done = true;
+    stop = true;
     try { await reader.cancel(); } catch (e) {}
     try { reader.releaseLock(); } catch (e) {}
     try { writer.releaseLock(); } catch (e) {}
@@ -101,26 +124,84 @@
     return found;
   }
 
+  function parseCfg(text) {
+    const m = text.match(/BOARDCFG ([^\r\n]*)/);
+    if (!m) return null;
+    const c = {};
+    for (const kv of m[1].trim().split(/\s+/)) { const i = kv.indexOf("="); if (i > 0) c[kv.slice(0, i)] = kv.slice(i + 1); }
+    return c;
+  }
+
+  // New firmware answers BIDQ with a BOARDID line and BCFQ with its settings. Older Phone Mirror only answers BHEL.
+  function parseId(text) {
+    const id = text.match(/BOARDID (\S+) (\S+) (\S+) (\S+)/);
+    if (id) return { id: id[1], fw: id[2], ver: id[3], board: id[4], cfg: parseCfg(text) };
+    return null;
+  }
+
+  function fillCfg(c) {
+    if (!c) return;
+    $("cCol").value = c.col; $("cRow").value = c.row; $("cMode").value = c.mode;
+    $("cFrame").value = c.frame; $("cSecs").value = c.secs; $("cSpeed").value = c.speed;
+    let sd = c.sd === "yes"
+      ? "SD card: " + esc(c.tall) + " tall photos, " + esc(c.square) + " square photos, " + esc(c.wall) + " wall pictures made for " + esc(c.grid) + " boards with a " + esc(c.gap) + " pixel gap."
+      : "SD card: no Phone Mirror pictures found. A missing or blank card is left alone.";
+    if (c.col === "1" && c.row === "1") sd += " This board leads the sync wire.";
+    cfgOut.innerHTML = "<b>Board " + esc(c.id) + "</b> spot " + esc(c.col) + " across, " + esc(c.row) + " down.<br>" + sd;
+  }
+
+  async function pickPort() {
+    if (!("serial" in navigator)) throw new Error("noserial");
+    return await navigator.serial.requestPort();
+  }
+
   btn.addEventListener("click", async () => {
-    if (!("serial" in navigator)) { show("This browser cannot talk to boards. Open this page in Chrome."); return; }
     let port;
-    try { port = await navigator.serial.requestPort(); } catch (e) { return; }
+    try { port = await pickPort(); } catch (e) { if (e.message === "noserial") show("This browser cannot talk to boards. Open this page in Chrome."); return; }
     btn.disabled = true;
     show("Checking the board...");
     try {
-      const f = await identify(port);
+      let old = null;
+      const f = await talk(port, ["BIDQ", "BCFQ", "BHEL"], (t) => {
+        const hi = t.match(/PHONEMIRROR (\S+) \S+ \S+ \S+ (\S+)/);
+        if (hi) old = { id: hi[2], fw: "2026-12-08-blue-phonemirror", ver: hi[1], board: "ESP32-C6", old: true };
+        const id = parseId(t);
+        if (id && (id.cfg || Number(id.ver) < 7)) return id;
+        return null;
+      }, 5000) || old;
       if (!f) {
         show("<b>No Phone Mirror firmware found.</b><br>This board is blank or runs other software. Press FLASH MY BOARD below to install Phone Mirror.");
       } else {
-        const latest = "6";
-        const note = f.ver === latest ? "This is the newest version. Flashing again is optional." :
+        const note = f.ver === LATEST ? "This is the newest version. Flashing again is optional." :
           "A newer version is ready. Press FLASH MY BOARD below to update." + (f.old ? " This older version does not show its version on screen." : "");
         show("<b>Board ID " + esc(f.id) + "</b><br>Installed: " + esc(f.fw) + " version " + esc(f.ver) + "<br>Board: " + esc(f.board) + "<br>" + note);
+        fillCfg(f.cfg);
       }
     } catch (e) {
       show("Could not read the board. Unplug it, plug it back in, and press CHECK BOARD again. If FLASH MY BOARD is open, close it first.");
     }
     btn.disabled = false;
+  });
+
+  async function cfgTalk(sends, label) {
+    let port;
+    try { port = await pickPort(); } catch (e) { if (e.message === "noserial") cfgOut.textContent = "This browser cannot talk to boards. Open this page in Chrome."; return; }
+    cfgOut.textContent = label;
+    try {
+      const c = await talk(port, sends, parseCfg, 5000);
+      if (c) fillCfg(c);
+      else cfgOut.textContent = "The board did not answer. Board setup needs Phone Mirror version " + LATEST + " or newer, so flash it first.";
+    } catch (e) {
+      cfgOut.textContent = "Could not reach the board. Unplug it, plug it back in, and try again. If FLASH MY BOARD is open, close it first.";
+    }
+  }
+
+  $("readBtn").addEventListener("click", () => cfgTalk(["BCFQ"], "Reading the board..."));
+  $("saveBtn").addEventListener("click", () => {
+    const n = (id, lo, hi) => Math.min(hi, Math.max(lo, parseInt($(id).value, 10) || lo));
+    const line = "col=" + n("cCol", 1, 40) + " row=" + n("cRow", 1, 40) + " mode=" + $("cMode").value +
+      " frame=" + $("cFrame").value + " secs=" + n("cSecs", 2, 3600) + " speed=" + n("cSpeed", 5, 600) + "\n";
+    cfgTalk(["BCFG" + line], "Saving to the board...");
   });
 </script>
 </body>

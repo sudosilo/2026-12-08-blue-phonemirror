@@ -3,15 +3,21 @@
 // The phone app streams JPEG frames over TCP; this firmware draws them.
 // WiFi: the board always runs its own hotspot, and also joins a network
 // if one is set through the web flasher (Improv serial).
+// With a Phone Mirror pack on the microSD card the board runs a photo book or a
+// scrolling wall picture whenever no phone is sending frames. Boards wired TX to RX
+// in a chain keep in step: the top left board sends start and sync ticks, every
+// board draws its own slice from its own card.
 
 #include <WiFi.h>
 #include <WiFiUdp.h>
 #include <Preferences.h>
 #include <Arduino_GFX_Library.h>
 #include <JPEGDEC.h>
+#include <SPI.h>
+#include <SD.h>
 
 #define FW_NAME "2026-12-08-blue-phonemirror"
-#define FW_VERSION "6"
+#define FW_VERSION "7"
 #define BOARD_NAME "ESP32-C6-LCD-1.47"
 
 #define PIN_MOSI 6
@@ -24,11 +30,16 @@
 #define PIN_BOOT 9
 
 // The microSD slot shares the display SPI bus (MOSI 6, SCLK 7, MISO 5).
-// Its chip select is held high at boot so a missing, blank or unformatted
-// card stays off the bus and cannot scramble the screen. The card is never
-// read, written or formatted by this firmware.
+// At boot the card is tried once. A missing, blank or unformatted card is put
+// back off the bus with its chip select held high, so it cannot scramble the
+// screen. The card is only ever read, never written or formatted.
 #define PIN_SD_CS 4
 #define PIN_SD_MISO 5
+
+// Sync wire between boards: TX (GPIO16) of one board to RX (GPIO17) of the next,
+// plus a shared ground. These are the pins marked TX and RX on the header.
+#define PIN_LINK_TX 16
+#define PIN_LINK_RX 17
 
 #define SCREEN_W 172
 #define SCREEN_H 320
@@ -45,8 +56,18 @@
 #define BLACK565 0x0000
 #define GREY565 0x52AA
 
-Arduino_DataBus *bus = new Arduino_ESP32SPI(PIN_DC, PIN_CS, PIN_SCLK, PIN_MOSI, GFX_NOT_DEFINED);
-Arduino_GFX *gfx = new Arduino_ST7789(bus, PIN_RST, 0, true, SCREEN_W, SCREEN_H, 34, 0, 34, 0);
+// Made in setup: the fast private bus when the card is not used, the shared bus when it is.
+Arduino_DataBus *bus = nullptr;
+Arduino_ST7789 *tft = nullptr;
+Arduino_GFX *gfx = nullptr;
+bool sdBus = false;
+bool sdActive = false;      // a picture from the SD card is on screen
+bool sdWasActive = false;   // cleared whenever something else draws, so the card redraws
+
+String cfgLine();
+void applyCfg(const String &line);
+void savePosition(int col, int row);
+String sdSummary();
 
 JPEGDEC jpeg;
 Preferences prefs;
@@ -131,9 +152,11 @@ void drawIdle(bool force) {
   centerText("by USB, open app", y + 28, 1, BLACK565);
   centerText("and tap START", y + 42, 1, BLUE565);
 
+  centerText(sdSummary(), SCREEN_H - 66, 1, GREY565);
   centerText(String(FW_NAME).substring(11) + " v" FW_VERSION, SCREEN_H - 54, 1, GREY565);
   centerText("ID " + boardId, SCREEN_H - 36, 3, BLUE565);
   gfx->fillRect(0, SCREEN_H - 6, SCREEN_W, 6, BLUE565);
+  sdWasActive = false;
 }
 
 int jpegDraw(JPEGDRAW *p) {
@@ -153,7 +176,15 @@ int jpegDraw(JPEGDRAW *p) {
 }
 
 void present() {
-  if (fb) gfx->draw16bitRGBBitmap(0, 0, fb, fbW, fbH);
+  if (!fb) return;
+  if (sdBus) {  // shared bus: one window, then the whole frame in one burst
+    gfx->startWrite();
+    tft->writeAddrWindow(0, 0, fbW, fbH);
+    SPI.writePixels(fb, (uint32_t)fbW * fbH * 2);
+    gfx->endWrite();
+  } else {
+    gfx->draw16bitRGBBitmap(0, 0, fb, fbW, fbH);
+  }
 }
 
 // One line that says which board this is and what is on it.
@@ -312,10 +343,12 @@ bool usbActive = false;
 uint32_t lastUsbFrame = 0;
 
 bool rainbowActive = false;
+uint32_t lastPhoneMs = 0;  // last time a phone frame was drawn
 
 // Decodes a frame into the off-screen buffer; shows it right away unless hold is set.
 void drawJpeg(uint32_t len, bool show) {
   framesShown = true;
+  lastPhoneMs = millis();
   rainbowActive = false;
   if (jpeg.openRAM(jpgBuf, len, jpegDraw)) {
     bool land = jpeg.getWidth() > jpeg.getHeight();
@@ -341,6 +374,20 @@ void handleUsbPacket() {
   }
   if (h[1] == 'I' && h[2] == 'D' && h[3] == 'Q') {
     Serial.print(idLine());
+    Serial.print("\n");
+    Serial.flush();
+    return;
+  }
+  if (h[1] == 'C' && h[2] == 'F' && h[3] == 'Q') {
+    Serial.print(cfgLine());
+    Serial.print("\n");
+    Serial.flush();
+    return;
+  }
+  if (h[1] == 'C' && h[2] == 'F' && h[3] == 'G') {
+    String line = Serial.readStringUntil('\n');
+    applyCfg(line);
+    Serial.print(cfgLine());
     Serial.print("\n");
     Serial.flush();
     return;
@@ -563,6 +610,7 @@ void udpPoll() {
       if (id == boardId) {
         cellCol = pkt[7]; cellRow = pkt[8]; wallCols = max(1, (int)pkt[9]); wallRows = max(1, (int)pkt[10]);
         wallWide = pkt[11] & 1; cellFlip = (pkt[11] >> 1) & 1; bezel = n > 12 ? pkt[12] : 0;
+        savePosition(cellCol, cellRow);  // the app's wall spot is also the SD wall spot
       }
     } else if (n >= 7 && pkt[0] == 'B' && pkt[1] == 'T' && pkt[2] == 'K') {
       uint32_t t = pkt[3] | (pkt[4] << 8) | (pkt[5] << 16) | ((uint32_t)pkt[6] << 24);
@@ -577,7 +625,29 @@ void udpPoll() {
   }
 }
 
-// ---------- microSD ----------
+// ---------- microSD photo book and wall ----------
+// Card layout, made by the SD card packer page:
+//   /pm/tall/000/000000.jpg ...    172x320 JPEG photos for tall framed boards
+//   /pm/square/000/000000.jpg ...  172x172 JPEG photos for square framed boards
+//   /pm/wall.txt                   "cols rows gap" of the wall the pictures were cut for
+//   /pm/wall/00000_r0.raw ...      one wide picture per row of boards, stored column by
+//                                  column (320 pixels each, RGB565 little endian)
+// Numbers run with no gaps, 1000 files per folder.
+
+#define LINK_TIMEOUT 3000
+
+enum { MODE_OFF = 0, MODE_BOOK = 1, MODE_WALL = 2 };
+
+bool sdReady = false;
+int nTall = 0, nSquare = 0, nWall = 0;
+int gridCols = 1, gridRows = 1, gridGap = 0;
+int cfgCol = 0, cfgRow = 0, cfgMode = MODE_BOOK, cfgSecs = 8, cfgSpeed = 60;
+bool cfgSquare = false;
+uint8_t *sdBuf = nullptr;  // read buffer for wall columns
+#define SD_BUF_COLS 32
+
+uint32_t sdHoldUntil = 0;   // info screen shown on demand pauses the card
+
 // Keeps the card deselected so it never answers display traffic.
 void sdRelease() {
   pinMode(PIN_SD_CS, OUTPUT);
@@ -585,12 +655,366 @@ void sdRelease() {
   pinMode(PIN_SD_MISO, INPUT_PULLUP);
 }
 
-// Hook for a future photo book mode that shows preloaded images from the card.
-// Not built yet: it returns false so nothing touches the card. When it is built,
-// mount the card with SD.begin(PIN_SD_CS) on the shared bus, look for a folder of
-// 172x320 JPEGs, and fall back to the idle screen if the card is missing or blank.
-bool photoBookAvailable() {
+String sdPath(char kind, int i, int row) {
+  char p[40];
+  if (kind == 't') snprintf(p, sizeof(p), "/pm/tall/%03d/%06d.jpg", i / 1000, i);
+  else if (kind == 's') snprintf(p, sizeof(p), "/pm/square/%03d/%06d.jpg", i / 1000, i);
+  else snprintf(p, sizeof(p), "/pm/wall/%05d_r%d.raw", i, row);
+  return String(p);
+}
+
+// Counts numbered files without listing big folders: doubles, then halves.
+int sdCount(char kind) {
+  if (!SD.exists(sdPath(kind, 0, 0))) return 0;
+  int lo = 1, hi = 2;  // file lo-1 exists
+  while (hi <= (1 << 20) && SD.exists(sdPath(kind, hi - 1, 0))) { lo = hi; hi *= 2; }
+  while (hi - lo > 1) {  // file lo-1 exists, file hi-1 does not
+    int mid = (lo + hi) / 2;
+    if (SD.exists(sdPath(kind, mid - 1, 0))) lo = mid; else hi = mid;
+  }
+  return lo;
+}
+
+// Tries the card once at boot, before the screen starts.
+bool sdProbe() {
+  pinMode(PIN_CS, OUTPUT);
+  digitalWrite(PIN_CS, HIGH);  // screen off the bus while the card is tried
+  pinMode(PIN_SD_CS, OUTPUT);
+  digitalWrite(PIN_SD_CS, HIGH);
+  SPI.begin(PIN_SCLK, PIN_SD_MISO, PIN_MOSI, -1);
+  bool ok = SD.begin(PIN_SD_CS, SPI, 20000000, "/sd", 3, false);
+  if (!ok) ok = SD.begin(PIN_SD_CS, SPI, 4000000, "/sd", 3, false);
+  if (ok) {
+    nTall = sdCount('t');
+    nSquare = sdCount('s');
+    nWall = 0;
+    File f = SD.open("/pm/wall.txt");
+    if (f) {
+      String t = f.readString();
+      f.close();
+      int c = 0, r = 0, g = 0;
+      if (sscanf(t.c_str(), "%d %d %d", &c, &r, &g) == 3 && c > 0 && r > 0 && c <= 40 && r <= 40) {
+        gridCols = c; gridRows = r; gridGap = max(0, g);
+        nWall = sdCount('w');
+      }
+    }
+    if (nTall + nSquare + nWall > 0) return true;
+    SD.end();
+  }
+  SPI.end();
+  sdRelease();
   return false;
+}
+
+void loadCfg() {
+  cfgCol = prefs.getInt("col", 0);
+  cfgRow = prefs.getInt("row", 0);
+  cfgMode = prefs.getInt("mode", MODE_BOOK);
+  cfgSquare = prefs.getBool("square", false);
+  cfgSecs = prefs.getInt("secs", 8);
+  cfgSpeed = prefs.getInt("speed", 60);
+}
+
+void savePosition(int col, int row) {
+  col = constrain(col, 0, 39); row = constrain(row, 0, 39);
+  if (col == cfgCol && row == cfgRow) return;
+  cfgCol = col; cfgRow = row;
+  prefs.putInt("col", cfgCol);
+  prefs.putInt("row", cfgRow);
+}
+
+bool isLeader() { return cfgCol == 0 && cfgRow == 0; }
+
+String cfgLine() {
+  const char *m = cfgMode == MODE_WALL ? "wall" : cfgMode == MODE_OFF ? "off" : "book";
+  return String("BOARDCFG id=") + boardId + " col=" + (cfgCol + 1) + " row=" + (cfgRow + 1) +
+         " mode=" + m + " frame=" + (cfgSquare ? "square" : "tall") + " secs=" + cfgSecs +
+         " speed=" + cfgSpeed + " sd=" + (sdReady ? "yes" : "no") + " tall=" + nTall +
+         " square=" + nSquare + " wall=" + nWall + " grid=" + gridCols + "x" + gridRows +
+         " gap=" + gridGap + " ver=" FW_VERSION;
+}
+
+// "col=2 row=1 mode=wall frame=square secs=8 speed=60", any subset, positions count from 1.
+void applyCfg(const String &line) {
+  int i = 0;
+  while (i < (int)line.length()) {
+    int sp = line.indexOf(' ', i);
+    if (sp < 0) sp = line.length();
+    String kv = line.substring(i, sp);
+    i = sp + 1;
+    int eq = kv.indexOf('=');
+    if (eq <= 0) continue;
+    String k = kv.substring(0, eq), v = kv.substring(eq + 1);
+    v.trim();
+    if (k == "col") savePosition(v.toInt() - 1, cfgRow);
+    else if (k == "row") savePosition(cfgCol, v.toInt() - 1);
+    else if (k == "mode") {
+      cfgMode = v == "wall" ? MODE_WALL : v == "off" ? MODE_OFF : MODE_BOOK;
+      prefs.putInt("mode", cfgMode);
+    } else if (k == "frame") {
+      cfgSquare = v == "square";
+      prefs.putBool("square", cfgSquare);
+    } else if (k == "secs") {
+      cfgSecs = constrain(v.toInt(), 2, 3600);
+      prefs.putInt("secs", cfgSecs);
+    } else if (k == "speed") {
+      cfgSpeed = constrain(v.toInt(), 5, 600);
+      prefs.putInt("speed", cfgSpeed);
+    }
+  }
+  sdWasActive = false;  // redraw from scratch with the new settings
+}
+
+// ---------- sync wire ----------
+// Lines look like "@W,img,pos10,speed*CK" or "@P,n,secs*CK", CK is a hex byte sum.
+// The leader (top left board) sends them; every other board acts on them and
+// passes them on through its own TX, so boards can be chained in any order.
+char lnBuf[72];
+int lnLen = 0;
+uint32_t lastLinkRx = 0;
+char linkKind = 0;
+int linkImg = 0, linkSpeed = 60;
+int32_t linkPos10 = 0;
+uint32_t linkAt = 0, linkN = 0;
+uint32_t lastLinkTx = 0;
+
+void linkSend(const char *body) {
+  uint8_t ck = 0;
+  for (const char *c = body; *c; c++) ck += (uint8_t)*c;
+  char line[80];
+  snprintf(line, sizeof(line), "%s*%02X\n", body, ck);
+  Serial1.print(line);
+}
+
+void linkLine() {
+  lnBuf[lnLen] = 0;
+  char *star = strrchr(lnBuf, '*');
+  if (lnBuf[0] != '@' || !star) return;
+  *star = 0;
+  uint8_t ck = 0;
+  for (char *c = lnBuf; *c; c++) ck += (uint8_t)*c;
+  if (strtoul(star + 1, nullptr, 16) != ck) return;
+  if (isLeader()) return;  // the leader keeps its own time
+  int a = 0, b = 0, c = 0;
+  if (lnBuf[1] == 'W' && sscanf(lnBuf + 2, ",%d,%d,%d", &a, &b, &c) == 3) {
+    linkKind = 'W'; linkImg = a; linkPos10 = b; linkSpeed = c; linkAt = millis();
+  } else if (lnBuf[1] == 'P' && sscanf(lnBuf + 2, ",%d,%d", &a, &b) == 2) {
+    linkKind = 'P'; linkN = (uint32_t)a; linkAt = millis();
+  } else {
+    return;
+  }
+  lastLinkRx = millis();
+  *star = '*';
+  Serial1.print(lnBuf);  // pass it down the chain
+  Serial1.print('\n');
+}
+
+void linkPoll() {
+  while (Serial1.available()) {
+    char c = (char)Serial1.read();
+    if (c == '\n' || c == '\r') {
+      if (lnLen > 0) linkLine();
+      lnLen = 0;
+    } else if (lnLen < (int)sizeof(lnBuf) - 1) {
+      if (c == '@') lnLen = 0;  // boot noise before a line is dropped
+      lnBuf[lnLen++] = c;
+    } else {
+      lnLen = 0;
+    }
+  }
+}
+
+// ---------- photo book ----------
+uint32_t bookN = 0, bookShownN = 0xFFFFFFFF, bookStart = 0;
+
+bool showPhoto(char kind, int idx) {
+  File f = SD.open(sdPath(kind, idx, 0));
+  if (!f) return false;
+  size_t len = f.size();
+  bool ok = len > 0 && len <= MAX_JPEG && f.read(jpgBuf, len) == len;
+  f.close();
+  if (!ok || !jpeg.openRAM(jpgBuf, len, jpegDraw)) return false;
+  setRot(0);
+  fbW = SCREEN_W; fbH = SCREEN_H;
+  int w = jpeg.getWidth(), h = jpeg.getHeight();
+  int x = w < SCREEN_W ? (SCREEN_W - w) / 2 : 0;
+  int y = h < SCREEN_H ? (SCREEN_H - h) / 2 : 0;
+  if (w < SCREEN_W || h < SCREEN_H) memset(fb, 0, SCREEN_W * SCREEN_H * 2);
+  jpeg.setPixelType(RGB565_LITTLE_ENDIAN);
+  jpeg.decode(x, y, 0);
+  jpeg.close();
+  present();
+  return true;
+}
+
+void runBook(bool synced, bool fresh) {
+  uint32_t now = millis();
+  uint32_t n;
+  if (synced) {
+    n = linkN;
+  } else {
+    if (fresh) bookStart = now - bookN * cfgSecs * 1000UL;
+    n = (now - bookStart) / (cfgSecs * 1000UL);
+    bookN = n;
+    if (isLeader() && now - lastLinkTx > 1000) {  // followers change with the leader
+      lastLinkTx = now;
+      char b[32];
+      snprintf(b, sizeof(b), "@P,%lu,%d", (unsigned long)n, cfgSecs);
+      linkSend(b);
+    }
+  }
+  if (!fresh && n == bookShownN) return;
+  bookShownN = n;
+  char kind = 't';
+  int count = nTall;
+  if ((cfgSquare && nSquare > 0) || nTall == 0) { kind = 's'; count = nSquare; }
+  if (count == 0) return;
+  // each board shows a different photo, all change together
+  uint32_t slot = cfgRow * 40 + cfgCol;
+  uint32_t pick = (n * 2654435761UL + slot * 40503UL) % (uint32_t)count;
+  for (int tries = 0; tries < 3 && !showPhoto(kind, (pick + tries) % count); tries++) {}
+}
+
+// ---------- wall picture scrolling across all boards ----------
+File wallFile;
+int wallOpen = -1, wallW = 0;
+int wallLastIc = 0;
+bool wallDrawn = false;
+int wallImg = 0;
+uint32_t wallStart = 0;
+uint32_t lastWallDraw = 0;
+
+int canvasW() { return gridCols * SCREEN_W + (gridCols - 1) * gridGap; }
+
+bool wallOpenImg(int img) {
+  if (img == wallOpen) return wallW > 0;
+  if (wallFile) wallFile.close();
+  wallOpen = img;
+  wallW = 0;
+  int row = min(cfgRow, gridRows - 1);
+  wallFile = SD.open(sdPath('w', img, row));
+  if (wallFile) wallW = wallFile.size() / (SCREEN_H * 2);
+  wallDrawn = false;
+  return wallW > 0;
+}
+
+// Fills screen columns sx..sx+n-1 with picture columns ic..ic+n-1, black outside the picture.
+void wallColumns(int sx, int n, int ic) {
+  int x = 0;
+  while (x < n) {
+    int c = ic + x;
+    if (c < 0 || c >= wallW) {
+      for (int y = 0; y < SCREEN_H; y++) fb[y * SCREEN_W + sx + x] = 0;
+      x++;
+      continue;
+    }
+    int k = min(n - x, wallW - c);
+    if (k > SD_BUF_COLS) k = SD_BUF_COLS;
+    wallFile.seek((uint32_t)c * SCREEN_H * 2);
+    size_t want = (size_t)k * SCREEN_H * 2;
+    if (wallFile.read(sdBuf, want) != want) memset(sdBuf, 0, want);
+    const uint16_t *col = (const uint16_t *)sdBuf;
+    for (int j = 0; j < k; j++) {
+      uint16_t *dst = fb + sx + x + j;
+      const uint16_t *src = col + j * SCREEN_H;
+      for (int y = 0; y < SCREEN_H; y++) dst[y * SCREEN_W] = src[y];
+    }
+    x += k;
+  }
+}
+
+// pos is how far the picture has travelled in from the right edge of the whole wall.
+void wallDraw(int img, int pos, bool fresh) {
+  setRot(0);
+  fbW = SCREEN_W; fbH = SCREEN_H;
+  if (!wallOpenImg(img)) {
+    if (!wallDrawn || fresh) { memset(fb, 0, SCREEN_W * SCREEN_H * 2); present(); wallDrawn = true; }
+    return;
+  }
+  int gx0 = min(cfgCol, gridCols - 1) * (SCREEN_W + gridGap);
+  int ic = gx0 - (canvasW() - pos);  // picture column under screen column 0
+  if (wallDrawn && !fresh && ic == wallLastIc) return;
+  int d = ic - wallLastIc;
+  if (!wallDrawn || fresh || d < 0 || d >= SCREEN_W) {
+    if (wallDrawn && !fresh && d < 0 && d > -4) return;  // tiny step back from a sync tick: wait
+    wallColumns(0, SCREEN_W, ic);
+  } else {
+    for (int y = 0; y < SCREEN_H; y++) {
+      uint16_t *row = fb + y * SCREEN_W;
+      memmove(row, row + d, (SCREEN_W - d) * 2);
+    }
+    wallColumns(SCREEN_W - d, d, ic + SCREEN_W - d);
+  }
+  wallLastIc = ic;
+  wallDrawn = true;
+  present();
+}
+
+void runWall(bool synced, bool fresh) {
+  uint32_t now = millis();
+  int img, pos;
+  if (synced) {
+    img = linkImg;
+    pos = (int)((linkPos10 + (int32_t)((now - linkAt) * linkSpeed / 100)) / 10);
+  } else {
+    if (fresh) wallStart = now;
+    if (!wallOpenImg(wallImg)) {  // missing picture: go on to the next one
+      wallImg = (wallImg + 1) % max(1, nWall);
+      wallStart = now;
+      wallOpenImg(wallImg);
+    }
+    int len = canvasW() + max(wallW, 1);
+    pos = (int)((now - wallStart) * (uint32_t)cfgSpeed / 1000);
+    if (pos >= len) {  // picture has left the wall, start the next one
+      wallImg = (wallImg + 1) % max(1, nWall);
+      wallStart = now;
+      pos = 0;
+    }
+    img = wallImg;
+    if (isLeader() && now - lastLinkTx > 100) {
+      lastLinkTx = now;
+      char b[40];
+      snprintf(b, sizeof(b), "@W,%d,%ld,%d", img, (long)((now - wallStart) * (uint32_t)cfgSpeed / 100), cfgSpeed);
+      linkSend(b);
+    }
+  }
+  if (!fresh && now - lastWallDraw < 15) return;
+  lastWallDraw = now;
+  wallDraw(img, pos, fresh);
+}
+
+// Runs the card whenever no phone is sending. Returns true while it owns the screen.
+bool sdRun(bool phoneBusy) {
+  uint32_t now = millis();
+  bool want = sdReady && cfgMode != MODE_OFF && !phoneBusy && now > sdHoldUntil;
+  if (!want) {
+    sdActive = false;
+    sdWasActive = false;
+    return false;
+  }
+  bool fresh = !sdWasActive;
+  sdWasActive = true;
+  sdActive = true;
+  bool synced = !isLeader() && lastLinkRx != 0 && now - lastLinkRx < LINK_TIMEOUT;
+  int mode = cfgMode;
+  if (synced) mode = linkKind == 'W' ? MODE_WALL : MODE_BOOK;
+  if (mode == MODE_WALL && nWall == 0) mode = MODE_BOOK;
+  if (mode == MODE_BOOK && nTall + nSquare == 0) mode = MODE_WALL;
+  static int lastMode = -1;
+  static bool lastSynced = false;
+  if (mode != lastMode || synced != lastSynced) { fresh = true; lastMode = mode; lastSynced = synced; }
+  if (fresh) { bookShownN = 0xFFFFFFFF; wallDrawn = false; }
+  if (mode == MODE_WALL) runWall(synced, fresh);
+  else runBook(synced, fresh);
+  return true;
+}
+
+String sdSummary() {
+  if (!sdReady) return String("SD none");
+  String s = "SD " + String(nTall + nSquare) + " pics";
+  if (nWall) s += " " + String(nWall) + " wall";
+  s += " @" + String(cfgCol + 1) + "," + String(cfgRow + 1);
+  return s;
 }
 
 // ---------- setup / loop ----------
@@ -599,7 +1023,16 @@ void setup() {
   Serial.setTimeout(1500);
   Serial.begin(115200);
   pinMode(PIN_BOOT, INPUT_PULLUP);
-  sdRelease();
+  Serial1.begin(115200, SERIAL_8N1, PIN_LINK_RX, PIN_LINK_TX);
+  sdReady = sdProbe();
+  if (sdReady) {  // card in use: the screen shares the SPI bus with it
+    bus = new Arduino_HWSPI(PIN_DC, PIN_CS, PIN_SCLK, PIN_MOSI, PIN_SD_MISO, &SPI, true);
+    sdBus = true;
+  } else {
+    bus = new Arduino_ESP32SPI(PIN_DC, PIN_CS, PIN_SCLK, PIN_MOSI, GFX_NOT_DEFINED);
+  }
+  tft = new Arduino_ST7789(bus, PIN_RST, 0, true, SCREEN_W, SCREEN_H, 34, 0, 34, 0);
+  gfx = tft;
   pinMode(PIN_BL, OUTPUT);
   digitalWrite(PIN_BL, HIGH);
   gfx->begin(40000000);
@@ -608,11 +1041,14 @@ void setup() {
 
   jpgBuf = (uint8_t *)malloc(MAX_JPEG);
   fb = (uint16_t *)malloc(SCREEN_W * SCREEN_H * 2);
+  if (sdReady) sdBuf = (uint8_t *)malloc(SD_BUF_COLS * SCREEN_H * 2);
+  if (!sdBuf) sdReady = false;
 
   prefs.begin("phonemirror", false);
   staSsid = prefs.getString("ssid", "");
   staPass = prefs.getString("pass", "");
   flipLand = prefs.getBool("flip", false);
+  loadCfg();
 
   uint64_t mac = ESP.getEfuseMac();
   char suffix[8];
@@ -629,6 +1065,7 @@ void setup() {
   udp.begin(WALL_PORT);
   led(0, 0, 0);
   drawIdle(true);
+  sdHoldUntil = millis() + 6000;  // board ID stays up for a moment before the card starts
   Serial.print(idLine());
   Serial.print("\n");
 }
@@ -637,7 +1074,10 @@ void loop() {
   serialPoll();
   serviceClient();
   udpPoll();
+  linkPoll();
   uint32_t now = millis();
+  bool phoneBusy = streaming || usbActive || rainbowActive || (lastPhoneMs != 0 && now - lastPhoneMs < 10000);
+  sdRun(phoneBusy);
   if (now - lastBeacon > 1000) {
     lastBeacon = now;
     sendBeacon();
@@ -653,11 +1093,14 @@ void loop() {
       if (curRot != 0) setRot(flipLand ? 3 : 1);
     } else if (held > 40) {
       framesShown = false;
+      lastPhoneMs = 0;
+      sdHoldUntil = now + 15000;  // info screen for a while, then the card again
+      sdActive = false;
       drawIdle(true);
     }
     bootDownMs = 0;
   }
-  if (!streaming && !usbActive && !rainbowActive && !framesShown && now - lastIdleDraw > 1000) {
+  if (!streaming && !usbActive && !rainbowActive && !framesShown && !sdActive && now - lastIdleDraw > 1000) {
     lastIdleDraw = now;
     drawIdle(false);
   }

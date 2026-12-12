@@ -5,8 +5,10 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Phone Mirror Flasher</title>
 <script type="module">
-  // Chrome on Android has WebUSB but no wired Web Serial, so bridge the board's USB serial through WebUSB.
-  if (!("serial" in navigator) && "usb" in navigator) {
+  // Chrome on Android only offers Bluetooth serial ports, which never list a USB board,
+  // so on Android the board's USB serial always goes through WebUSB instead.
+  const android = /Android/i.test(navigator.userAgent);
+  if ("usb" in navigator && (android || !("serial" in navigator))) {
     const mod = await import("https://cdn.jsdelivr.net/npm/web-serial-polyfill@1.0.15/dist/serial.js");
     Object.defineProperty(navigator, "serial", { value: mod.serial, configurable: true });
   }

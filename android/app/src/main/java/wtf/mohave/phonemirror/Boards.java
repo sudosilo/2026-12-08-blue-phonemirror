@@ -112,7 +112,26 @@ public class Boards {
             }
         } catch (Exception ignored) {
         }
-        return null;
+        ArrayList<String> local = localWifiIps();
+        return local.isEmpty() ? null : local.get(0);
+    }
+
+    /** Every WiFi address this phone holds, including the one it has while running its own hotspot. */
+    static ArrayList<String> localWifiIps() {
+        ArrayList<String> out = new ArrayList<>();
+        try {
+            for (java.net.NetworkInterface ni : java.util.Collections.list(java.net.NetworkInterface.getNetworkInterfaces())) {
+                if (!ni.isUp() || ni.isLoopback()) continue;
+                String name = ni.getName().toLowerCase();
+                if (!(name.startsWith("wlan") || name.startsWith("swlan") || name.startsWith("ap")
+                        || name.startsWith("softap") || name.startsWith("wifi") || name.startsWith("p2p"))) continue;
+                for (java.net.InetAddress a : java.util.Collections.list(ni.getInetAddresses())) {
+                    if (a instanceof java.net.Inet4Address && a.isSiteLocalAddress()) out.add(a.getHostAddress());
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return out;
     }
 
     static String broadcastAddress(Context ctx) {
@@ -187,14 +206,18 @@ public class Boards {
         }
 
         // sweep
-        String me = wifiBase(ctx);
-        if (me != null) {
-            String base = me.substring(0, me.lastIndexOf('.') + 1);
-            java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(48);
+        java.util.LinkedHashSet<String> mine = new java.util.LinkedHashSet<>();
+        String cmIp = wifiBase(ctx);
+        if (cmIp != null) mine.add(cmIp);
+        mine.addAll(localWifiIps());
+        java.util.LinkedHashSet<String> bases = new java.util.LinkedHashSet<>();
+        for (String m : mine) if (!m.startsWith("192.168.4.")) bases.add(m.substring(0, m.lastIndexOf('.') + 1));
+        if (!bases.isEmpty()) {
+            java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(64);
             ArrayList<java.util.concurrent.Future<Board>> jobs = new ArrayList<>();
-            for (int i = 1; i < 255; i++) {
+            for (String base : bases) for (int i = 1; i < 255; i++) {
                 final String ip = base + i;
-                if (ip.equals(me)) continue;
+                if (mine.contains(ip)) continue;
                 jobs.add(pool.submit(() -> hello(ip)));
             }
             for (java.util.concurrent.Future<Board> f : jobs) {

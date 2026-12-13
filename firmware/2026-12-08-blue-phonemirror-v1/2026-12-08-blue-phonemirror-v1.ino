@@ -73,6 +73,18 @@ String sdSummary();
 JPEGDEC jpeg;
 Preferences prefs;
 
+WiFiServer server(FRAME_PORT);
+WiFiClient client;
+WiFiUDP udp;
+
+uint8_t *jpgBuf = nullptr;
+uint16_t *fb = nullptr;      // off-screen frame so a whole wall of boards can flip at once
+int fbW = SCREEN_W, fbH = SCREEN_H;
+String boardId;
+String apName;
+String staSsid;
+String staPass;
+
 // WiFi baked into the image by the Phone Mirror app right before it flashes.
 // Layout: 8 byte tag, 8 byte stamp, 33 byte network name, 65 byte password.
 __attribute__((used)) const volatile uint8_t BAKED_WIFI[128] = {
@@ -101,17 +113,6 @@ void applyBakedWifi() {
   prefs.putString("pass", staPass);
   prefs.putString("baked", String(stamp));
 }
-WiFiServer server(FRAME_PORT);
-WiFiClient client;
-WiFiUDP udp;
-
-uint8_t *jpgBuf = nullptr;
-uint16_t *fb = nullptr;      // off-screen frame so a whole wall of boards can flip at once
-int fbW = SCREEN_W, fbH = SCREEN_H;
-String boardId;
-String apName;
-String staSsid;
-String staPass;
 bool streaming = false;
 bool framesShown = false;  // once a phone frame is on screen, it stays until the next one
 uint32_t bootDownMs = 0;

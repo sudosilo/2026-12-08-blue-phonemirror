@@ -16,9 +16,10 @@
 #include <SPI.h>
 #include <SD.h>
 #include <esp_now.h>
+#include <esp_mac.h>
 
 #define FW_NAME "2026-12-08-blue-phonemirror"
-#define FW_VERSION "11"
+#define FW_VERSION "12"
 #define BOARD_NAME "ESP32-C6-LCD-1.47"
 
 #define PIN_MOSI 6
@@ -1128,9 +1129,11 @@ void setup() {
   flipLand = prefs.getBool("flip", false);
   loadCfg();
 
-  uint64_t mac = ESP.getEfuseMac();
+  // last three bytes of this board's own WiFi MAC, different on every board
+  uint8_t mac[6];
+  esp_read_mac(mac, ESP_MAC_WIFI_STA);
   char suffix[8];
-  snprintf(suffix, sizeof(suffix), "%04X", (uint16_t)((mac >> 32) & 0xFFFF));
+  snprintf(suffix, sizeof(suffix), "%02X%02X%02X", mac[3], mac[4], mac[5]);
   apName = String("BLUE-MIRROR-") + suffix;
   boardId = String(suffix);
 

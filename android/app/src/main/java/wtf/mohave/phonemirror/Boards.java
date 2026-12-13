@@ -200,6 +200,16 @@ public class Boards {
         return new Board(p[5], ip, v);
     }
 
+    /** Adds a board, keeping two boards apart even when old firmware gives them the same id. */
+    static void add(LinkedHashMap<String, Board> found, Board bd) {
+        Board have = found.get(bd.id);
+        if (have != null && !have.ip.equals(bd.ip)) {
+            for (Board o : found.values()) if (o.ip.equals(bd.ip)) return;
+            bd.id = bd.id + "-" + bd.ip.substring(bd.ip.lastIndexOf('.') + 1);
+        }
+        found.put(bd.id, bd);
+    }
+
     /** Listens for board announcements and sweeps the network; returns every board found. */
     static ArrayList<Board> find(Context ctx) {
         LinkedHashMap<String, Board> found = new LinkedHashMap<>();
@@ -241,7 +251,7 @@ public class Boards {
                 }
                 String msg = new String(pk.getData(), 0, pk.getLength(), StandardCharsets.UTF_8).trim();
                 Board bd = parse(msg, pk.getAddress().getHostAddress());
-                if (bd != null && !bd.ip.startsWith("192.168.4.")) found.put(bd.id, bd);
+                if (bd != null && !bd.ip.startsWith("192.168.4.")) add(found, bd);
             }
         } catch (Exception ignored) {
         } finally {
@@ -266,7 +276,7 @@ public class Boards {
             for (java.util.concurrent.Future<Board> f : jobs) {
                 try {
                     Board bd = f.get();
-                    if (bd != null) found.put(bd.id, bd);
+                    if (bd != null) add(found, bd);
                 } catch (Exception ignored) {
                 }
             }

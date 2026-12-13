@@ -19,7 +19,7 @@
 #include <esp_mac.h>
 
 #define FW_NAME "2026-12-08-blue-phonemirror"
-#define FW_VERSION "12"
+#define FW_VERSION "13"
 #define BOARD_NAME "ESP32-C6-LCD-1.47"
 
 #define PIN_MOSI 6
@@ -661,9 +661,8 @@ void udpPoll() {
       }
     } else if (n >= 12 && pkt[0] == 'B' && pkt[1] == 'C' && pkt[2] == 'F') {
       // config for one board: id(4) col row cols rows wide flip bezel
-      char idc[5] = { (char)pkt[3], (char)pkt[4], (char)pkt[5], (char)pkt[6], 0 };
-      String id(idc);
-      if (id == boardId) {
+      // the app sends this packet straight to this board's own address, so it is always for this board
+      {
         cellCol = pkt[7]; cellRow = pkt[8]; wallCols = max(1, (int)pkt[9]); wallRows = max(1, (int)pkt[10]);
         wallWide = pkt[11] & 1; cellFlip = (pkt[11] >> 1) & 1; bezel = n > 12 ? pkt[12] : 0;
         savePosition(cellCol, cellRow);  // the app's wall spot is also the SD wall spot

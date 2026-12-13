@@ -79,8 +79,21 @@ public class Boards {
         return m;
     }
 
-    static void saveKnown(Context c, ArrayList<Board> boards) {
-        LinkedHashMap<String, String> m = known(c);
+    static void saveKnown(Context c, ArrayList<Board> boards) { saveKnown(c, boards, false); }
+
+    static void saveKnown(Context c, ArrayList<Board> boards, boolean prune) {
+        if (!prune || boards.isEmpty()) { addKnown(c, boards, known(c)); return; }
+        // a full search drops boards that no longer answer (old ids from older firmware)
+        LinkedHashMap<String, String> m = new LinkedHashMap<>();
+        java.util.HashSet<String> live = new java.util.HashSet<>();
+        for (Board b : boards) live.add(b.id);
+        ArrayList<String> kept = new ArrayList<>();
+        for (String id : order(c)) if (live.contains(id)) kept.add(id);
+        setOrder(c, kept);
+        addKnown(c, boards, m);
+    }
+
+    static void addKnown(Context c, ArrayList<Board> boards, LinkedHashMap<String, String> m) {
         for (Board b : boards) m.put(b.id, b.ip);
         StringBuilder sb = new StringBuilder();
         for (String k : m.keySet()) {
@@ -283,7 +296,7 @@ public class Boards {
             pool.shutdownNow();
         }
         ArrayList<Board> out = new ArrayList<>(found.values());
-        saveKnown(ctx, out);
+        saveKnown(ctx, out, true);
         return out;
     }
 
@@ -307,8 +320,15 @@ public class Boards {
         rainbowOn = true;
         final Context c = ctx.getApplicationContext();
         new Thread(() -> {
+            DatagramSocket direct = null;
             try (DatagramSocket sock = new DatagramSocket()) {
                 sock.setBroadcast(true);
+                // board addresses go out over WiFi, never through a VPN
+                direct = new DatagramSocket();
+                wifiNet = findWifiNet(c);
+                if (wifiNet != null) {
+                    try { wifiNet.bindSocket(direct); } catch (Exception ignored) { }
+                }
                 InetAddress bcast = InetAddress.getByName(broadcastAddress(c));
                 long lastCfg = 0;
                 long t0 = System.currentTimeMillis();
@@ -316,25 +336,31 @@ public class Boards {
                     long now = System.currentTimeMillis();
                     if (now - lastCfg > 2000) {
                         lastCfg = now;
-                        sendConfig(c, sock);
+                        sendConfig(c, direct, sock);
                     }
                     int t = (int) (now - t0);
-                    byte[] tick = new byte[]{'B', 'T', 'K', (byte) t, (byte) (t >> 8), (byte) (t >> 16), (byte) (t >> 24)};
+                    ArrayList<Board> wb = wallBoards(c);
+                    int cols = cols(c);
+                    int rows = Math.max(1, (wb.size() + cols - 1) / cols);
+                    byte[] tick = new byte[]{'B', 'T', 'K', (byte) t, (byte) (t >> 8), (byte) (t >> 16), (byte) (t >> 24),
+                            (byte) cols, (byte) rows, (byte) (wide(c) ? 1 : 0), (byte) gap(c)};
                     sock.send(new DatagramPacket(tick, tick.length, bcast, WALL_PORT));
-                    for (Board b : wallBoards(c)) {
-                        sock.send(new DatagramPacket(tick, tick.length, InetAddress.getByName(b.ip), WALL_PORT));
+                    for (Board b : wb) {
+                        DatagramSocket out = b.ip.startsWith(hotspotPrefix) ? sock : direct;
+                        try { out.send(new DatagramPacket(tick, tick.length, InetAddress.getByName(b.ip), WALL_PORT)); } catch (Exception ignored) { }
                     }
                     Thread.sleep(200);
                 }
             } catch (Exception ignored) {
             } finally {
+                if (direct != null) direct.close();
                 rainbowOn = false;
             }
         }, "mirror-rainbow").start();
     }
 
     /** Tells every board where it sits on the wall. */
-    static void sendConfig(Context c, DatagramSocket sock) throws Exception {
+    static void sendConfig(Context c, DatagramSocket direct, DatagramSocket hotspot) throws Exception {
         ArrayList<Board> boards = wallBoards(c);
         int cols = cols(c);
         int rows = Math.max(1, (boards.size() + cols - 1) / cols);
@@ -345,7 +371,8 @@ public class Boards {
             int flags = (wide ? 1 : 0) | (flipped(c, b.id) ? 2 : 0);
             byte[] pkt = new byte[]{'B', 'C', 'F', id[0], id[1], id[2], id[3],
                     (byte) (i % cols), (byte) (i / cols), (byte) cols, (byte) rows, (byte) flags, (byte) gap(c)};
-            sock.send(new DatagramPacket(pkt, pkt.length, InetAddress.getByName(b.ip), WALL_PORT));
+            DatagramSocket out = b.ip.startsWith(hotspotPrefix) ? hotspot : direct;
+            try { out.send(new DatagramPacket(pkt, pkt.length, InetAddress.getByName(b.ip), WALL_PORT)); } catch (Exception ignored) { }
         }
     }
 }

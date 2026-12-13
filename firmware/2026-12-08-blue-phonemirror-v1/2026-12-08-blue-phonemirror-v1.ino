@@ -19,7 +19,7 @@
 #include <esp_mac.h>
 
 #define FW_NAME "2026-12-08-blue-phonemirror"
-#define FW_VERSION "13"
+#define FW_VERSION "14"
 #define BOARD_NAME "ESP32-C6-LCD-1.47"
 
 #define PIN_MOSI 6
@@ -670,6 +670,12 @@ void udpPoll() {
     } else if (n >= 7 && pkt[0] == 'B' && pkt[1] == 'T' && pkt[2] == 'K') {
       uint32_t t = pkt[3] | (pkt[4] << 8) | (pkt[5] << 16) | ((uint32_t)pkt[6] << 24);
       tickOffset = (int32_t)(t - millis());
+      if (n >= 11) {  // the wall shape rides along with every tick, so a board needs only its own spot
+        wallCols = max(1, (int)pkt[7]); wallRows = max(1, (int)pkt[8]);
+        wallWide = pkt[9] & 1; bezel = pkt[10];
+        if (cellCol >= wallCols) cellCol = wallCols - 1;
+        if (cellRow >= wallRows) cellRow = wallRows - 1;
+      }
       lastTick = millis();
       if (!rainbowActive && !streaming && !usbActive) { rainbowActive = true; led(0, 0, 40); }
     }
@@ -775,6 +781,7 @@ void loadCfg() {
 
 void savePosition(int col, int row) {
   col = constrain(col, 0, 39); row = constrain(row, 0, 39);
+  cellCol = col; cellRow = row;  // the saved spot is also this board's spot in Rainbow Run
   if (col == cfgCol && row == cfgRow) return;
   cfgCol = col; cfgRow = row;
   prefs.putInt("col", cfgCol);
@@ -1127,6 +1134,7 @@ void setup() {
   applyBakedWifi();
   flipLand = prefs.getBool("flip", false);
   loadCfg();
+  cellCol = cfgCol; cellRow = cfgRow;
 
   // last three bytes of this board's own WiFi MAC, different on every board
   uint8_t mac[6];

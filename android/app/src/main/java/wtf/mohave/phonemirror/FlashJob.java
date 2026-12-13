@@ -49,11 +49,16 @@ public class FlashJob {
         MirrorService.status = s;
     }
 
-    static void start(Context ctx) {
+    String wifiSsid = "";
+    String wifiPass = "";
+
+    static void start(Context ctx, String ssid, String pass) {
         if (running) return;
         running = true;
         new Thread(() -> {
             FlashJob job = new FlashJob(ctx);
+            job.wifiSsid = ssid == null ? "" : ssid;
+            job.wifiPass = pass == null ? "" : pass;
             try {
                 job.run();
             } catch (Exception e) {
@@ -213,6 +218,7 @@ public class FlashJob {
         }
 
         byte[] image = loadImage();
+        if (wifiSsid.length() > 0) bakeWifi(image, wifiSsid, wifiPass);
 
         boolean synced = sync();
         if (!synced) {
@@ -306,6 +312,63 @@ public class FlashJob {
         MirrorService.needsFlash = false;
         Thread.sleep(2500);
         say("Board flashed. Tap START to mirror your screen.");
+    }
+
+    // ---------- WiFi baked into the image ----------
+
+    static final byte[] BAKE_TAG = {(byte) 0xB7, 0x50, 0x4D, 0x57, 0x49, 0x46, 0x49, (byte) 0x9E};
+
+    static int getInt(byte[] b, int o) {
+        return (b[o] & 0xFF) | ((b[o + 1] & 0xFF) << 8) | ((b[o + 2] & 0xFF) << 16) | ((b[o + 3] & 0xFF) << 24);
+    }
+
+    /** Writes the WiFi name and password into the firmware block, then fixes the app image checksum and hash. */
+    static void bakeWifi(byte[] img, String ssid, String pass) throws Exception {
+        byte[] sb = ssid.getBytes("UTF-8");
+        byte[] pb = pass.getBytes("UTF-8");
+        if (sb.length > 32) throw new Exception("The WiFi name is longer than 32 characters.");
+        if (pb.length > 64) throw new Exception("The WiFi password is longer than 64 characters.");
+
+        int app = -1;
+        for (int e = 0x8000; e < 0x8C00; e += 32) {
+            if ((img[e] & 0xFF) != 0xAA || (img[e + 1] & 0xFF) != 0x50) break;
+            if (img[e + 2] == 0) { app = getInt(img, e + 4); break; }
+        }
+        if (app < 0) throw new Exception("No app found in the firmware file.");
+
+        int tag = -1;
+        outer:
+        for (int i = app; i + 128 <= img.length; i++) {
+            for (int k = 0; k < BAKE_TAG.length; k++) if (img[i + k] != BAKE_TAG[k]) continue outer;
+            tag = i;
+            break;
+        }
+        if (tag < 0) throw new Exception("This firmware has no WiFi block.");
+
+        byte[] block = new byte[128];
+        System.arraycopy(BAKE_TAG, 0, block, 0, 8);
+        byte[] stamp = new byte[8];
+        new java.security.SecureRandom().nextBytes(stamp);
+        System.arraycopy(stamp, 0, block, 8, 8);
+        System.arraycopy(sb, 0, block, 16, sb.length);
+        System.arraycopy(pb, 0, block, 49, pb.length);
+
+        int delta = 0;
+        for (int i = 0; i < 128; i++) delta ^= (img[tag + i] ^ block[i]) & 0xFF;
+        System.arraycopy(block, 0, img, tag, 128);
+
+        if ((img[app] & 0xFF) != 0xE9) throw new Exception("The firmware app header is damaged.");
+        int count = img[app + 1] & 0xFF;
+        boolean hashed = img[app + 23] == 1;
+        int pos = app + 24;
+        for (int s = 0; s < count; s++) pos += 8 + getInt(img, pos + 4);
+        while ((pos - app + 1) % 16 != 0) pos++;
+        img[pos] = (byte) ((img[pos] & 0xFF) ^ delta);
+        if (hashed) {
+            MessageDigest sha = MessageDigest.getInstance("SHA-256");
+            sha.update(img, app, pos + 1 - app);
+            System.arraycopy(sha.digest(), 0, img, pos + 1, 32);
+        }
     }
 
     // ---------- helpers ----------

@@ -18,7 +18,7 @@
 #include <esp_now.h>
 
 #define FW_NAME "2026-12-08-blue-phonemirror"
-#define FW_VERSION "9"
+#define FW_VERSION "10"
 #define BOARD_NAME "ESP32-C6-LCD-1.47"
 
 #define PIN_MOSI 6
@@ -72,6 +72,35 @@ String sdSummary();
 
 JPEGDEC jpeg;
 Preferences prefs;
+
+// WiFi baked into the image by the Phone Mirror app right before it flashes.
+// Layout: 8 byte tag, 8 byte stamp, 33 byte network name, 65 byte password.
+__attribute__((used)) const volatile uint8_t BAKED_WIFI[128] = {
+  0xB7, 0x50, 0x4D, 0x57, 0x49, 0x46, 0x49, 0x9E
+};
+
+String bakedField(int at, int maxLen) {
+  String out;
+  for (int i = 0; i < maxLen; i++) {
+    char c = (char)BAKED_WIFI[at + i];
+    if (c == 0) break;
+    out += c;
+  }
+  return out;
+}
+
+void applyBakedWifi() {
+  String ssid = bakedField(16, 32);
+  if (ssid.length() == 0) return;
+  char stamp[17];
+  for (int i = 0; i < 8; i++) snprintf(stamp + i * 2, 3, "%02X", BAKED_WIFI[8 + i]);
+  if (prefs.getString("baked", "") == String(stamp)) return;
+  staSsid = ssid;
+  staPass = bakedField(49, 64);
+  prefs.putString("ssid", staSsid);
+  prefs.putString("pass", staPass);
+  prefs.putString("baked", String(stamp));
+}
 WiFiServer server(FRAME_PORT);
 WiFiClient client;
 WiFiUDP udp;
@@ -1090,6 +1119,7 @@ void setup() {
   prefs.begin("phonemirror", false);
   staSsid = prefs.getString("ssid", "");
   staPass = prefs.getString("pass", "");
+  applyBakedWifi();
   flipLand = prefs.getBool("flip", false);
   loadCfg();
 

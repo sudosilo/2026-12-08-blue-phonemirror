@@ -40,7 +40,7 @@ public class MainActivity extends Activity {
 
     Button flashButton;
     Button wifiButton;
-    static final int BUNDLED_FW = 5;
+    static final int BUNDLED_FW = 10;
     static volatile boolean wifiBusy = false;
     boolean usbReceiverOn = false;
 
@@ -189,12 +189,7 @@ public class MainActivity extends Activity {
         root.addView(flashButton, fp);
         flashButton.setOnClickListener(v -> {
             if (FlashJob.running) return;
-            if (MirrorService.running) {
-                Intent stop = new Intent(this, MirrorService.class);
-                stop.setAction(MirrorService.ACTION_STOP);
-                startService(stop);
-            }
-            FlashJob.start(this);
+            askFlashWifi();
         });
 
         wifiButton = makeButton("BOARD WIFI", Color.WHITE, BLUE);
@@ -553,6 +548,42 @@ public class MainActivity extends Activity {
         } catch (Exception e) {
             return 0;
         }
+    }
+
+    /** Asks for the WiFi the board should join, then flashes it into the board with the firmware. */
+    void askFlashWifi() {
+        SharedPreferences sp = getSharedPreferences("mirror", MODE_PRIVATE);
+        android.widget.EditText ssid = new android.widget.EditText(this);
+        ssid.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
+        ssid.setHint("WiFi name");
+        ssid.setSingleLine(true);
+        ssid.setText(sp.getString("flash_ssid", ""));
+        android.widget.EditText pass = new android.widget.EditText(this);
+        pass.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
+        pass.setHint("WiFi password");
+        pass.setSingleLine(true);
+        pass.setText(sp.getString("flash_pass", ""));
+        android.widget.LinearLayout box = new android.widget.LinearLayout(this);
+        box.setOrientation(android.widget.LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(8), dp(20), 0);
+        box.addView(ssid);
+        box.addView(pass);
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("WiFi to flash into the board")
+                .setView(box)
+                .setPositiveButton("FLASH", (dlg, w) -> {
+                    String s1 = ssid.getText().toString().trim();
+                    String p1 = pass.getText().toString();
+                    sp.edit().putString("flash_ssid", s1).putString("flash_pass", p1).apply();
+                    if (MirrorService.running) {
+                        Intent stop = new Intent(this, MirrorService.class);
+                        stop.setAction(MirrorService.ACTION_STOP);
+                        startService(stop);
+                    }
+                    FlashJob.start(this, s1, p1);
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
     }
 
     void startWifiSetup() {

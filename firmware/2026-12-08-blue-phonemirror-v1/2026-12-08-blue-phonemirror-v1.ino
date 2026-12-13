@@ -18,7 +18,7 @@
 #include <esp_now.h>
 
 #define FW_NAME "2026-12-08-blue-phonemirror"
-#define FW_VERSION "10"
+#define FW_VERSION "11"
 #define BOARD_NAME "ESP32-C6-LCD-1.47"
 
 #define PIN_MOSI 6
@@ -489,6 +489,10 @@ void sendBeacon() {
   if (WiFi.status() == WL_CONNECTED) {
     String staMsg = msg + WiFi.localIP().toString() + " " + boardId;
     udp.beginPacket(WiFi.broadcastIP(), BEACON_PORT);
+    udp.print(staMsg);
+    udp.endPacket();
+    // straight to the phone too when the phone is the hotspot
+    udp.beginPacket(WiFi.gatewayIP(), BEACON_PORT);
     udp.print(staMsg);
     udp.endPacket();
   }

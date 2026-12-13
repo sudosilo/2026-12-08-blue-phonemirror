@@ -141,10 +141,37 @@ public class Boards {
     }
 
     /** Asks one address for its greeting over the frame port. */
+    /** The phone's WiFi network, so board traffic skips any VPN. Null while the phone only runs a hotspot. */
+    static volatile android.net.Network wifiNet;
+    static volatile String hotspotPrefix = "~";
+
+    static android.net.Network findWifiNet(Context ctx) {
+        try {
+            android.net.ConnectivityManager cm = (android.net.ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+            for (android.net.Network n : cm.getAllNetworks()) {
+                android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(n);
+                if (caps != null && caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)
+                        && !caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) return n;
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    /** Sends a board socket over WiFi instead of through a VPN. */
+    static void bindToWifi(Context ctx, Socket s, String ip) {
+        if (wifiNet == null && ctx != null) wifiNet = findWifiNet(ctx);
+        android.net.Network n = wifiNet;
+        if (n != null && !ip.startsWith(hotspotPrefix)) {
+            try { n.bindSocket(s); } catch (Exception ignored) { }
+        }
+    }
+
     static Board hello(String ip) {
         try (Socket s = new Socket()) {
-            s.connect(new InetSocketAddress(ip, MirrorService.FRAME_PORT), 700);
-            s.setSoTimeout(1200);
+            bindToWifi(null, s, ip);
+            s.connect(new InetSocketAddress(ip, MirrorService.FRAME_PORT), 900);
+            s.setSoTimeout(1500);
             OutputStream os = s.getOutputStream();
             os.write("BHEL".getBytes(StandardCharsets.US_ASCII));
             os.flush();
@@ -176,6 +203,22 @@ public class Boards {
     /** Listens for board announcements and sweeps the network; returns every board found. */
     static ArrayList<Board> find(Context ctx) {
         LinkedHashMap<String, Board> found = new LinkedHashMap<>();
+        wifiNet = findWifiNet(ctx);
+        String cmIp0 = null;
+        try {
+            if (wifiNet != null) {
+                android.net.ConnectivityManager cm = (android.net.ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+                for (android.net.LinkAddress la : cm.getLinkProperties(wifiNet).getLinkAddresses())
+                    if (la.getAddress() instanceof java.net.Inet4Address) cmIp0 = la.getAddress().getHostAddress();
+            }
+        } catch (Exception ignored) {
+        }
+        hotspotPrefix = "~";
+        for (String ip : localWifiIps()) {
+            if (cmIp0 == null || !ip.substring(0, ip.lastIndexOf('.')).equals(cmIp0.substring(0, cmIp0.lastIndexOf('.')))) {
+                hotspotPrefix = ip.substring(0, ip.lastIndexOf('.') + 1);
+            }
+        }
 
         // announcements
         WifiManager wifi = (WifiManager) ctx.getApplicationContext().getSystemService(Context.WIFI_SERVICE);
@@ -187,7 +230,7 @@ public class Boards {
             sock.setBroadcast(true);
             sock.bind(new InetSocketAddress(MirrorService.BEACON_PORT));
             sock.setSoTimeout(400);
-            long end = System.currentTimeMillis() + 2500;
+            long end = System.currentTimeMillis() + 4000;
             byte[] b = new byte[256];
             while (System.currentTimeMillis() < end) {
                 DatagramPacket pk = new DatagramPacket(b, b.length);

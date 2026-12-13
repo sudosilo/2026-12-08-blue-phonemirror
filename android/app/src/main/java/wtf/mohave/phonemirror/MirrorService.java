@@ -298,6 +298,7 @@ public class MirrorService extends Service {
             status = "Connecting to " + ip + " ...";
             try {
                 Socket s = new Socket();
+                Boards.bindToWifi(this, s, ip);
                 s.connect(new InetSocketAddress(ip, FRAME_PORT), 2500);
                 s.setTcpNoDelay(true);
                 s.setSoTimeout(4000);
@@ -318,6 +319,12 @@ public class MirrorService extends Service {
         String[] p = hello.split(" ");
         if (p.length >= 5 && p[4].contains(".")) {
             ctx.getSharedPreferences("mirror", MODE_PRIVATE).edit().putString("lastIp", p[4]).apply();
+            Boards.Board b = Boards.parse(hello, p[4]);
+            if (b != null) {
+                java.util.ArrayList<Boards.Board> one = new java.util.ArrayList<>();
+                one.add(b);
+                Boards.saveKnown(ctx, one);
+            }
         }
     }
 
@@ -351,6 +358,7 @@ public class MirrorService extends Service {
             final String ip = base + i;
             ecs.submit(() -> {
                 try (Socket s = new Socket()) {
+                    Boards.bindToWifi(this, s, ip);
                     s.connect(new InetSocketAddress(ip, FRAME_PORT), 600);
                     return ip;
                 } catch (Exception e) {
@@ -493,6 +501,7 @@ public class MirrorService extends Service {
         for (int i = 0; i < n; i++) {
             try {
                 Socket sk = new Socket();
+                Boards.bindToWifi(this, sk, boards.get(i).ip);
                 sk.connect(new InetSocketAddress(boards.get(i).ip, FRAME_PORT), 1500);
                 sk.setTcpNoDelay(true);
                 sk.setSoTimeout(4000);
